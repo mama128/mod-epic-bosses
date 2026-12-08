@@ -1,11 +1,12 @@
 # mod-epic-bosses (AzerothCore 3.3.5a)
-<img width="1024" height="506" alt="Banner" src="https://github.com/user-attachments/assets/0f1f4324-d777-44f3-b922-1fec5a327549" />
+
+![mod-epic-bosses](https://github.com/user-attachments/assets/f754f1db-b393-4a0c-b677-b7d8f86ca398)
 
 **`mod-epic-bosses`** is a C++ module for **AzerothCore 3.3.5a (Wrath of the Lich King)** designed to enhance both immersion ("Game Feel") and combat strategies during boss or mob encounters.
 
 Entirely driven by its configuration file (requiring no recompilation or database edits), this module allows you to attach visual, audio, and atmospheric effects as well as **custom spells, synchronized physical animations, threat/aggro resets, and standardized TBC/WotLK boss immunities for Vanilla bosses** to any creature (`EntryID`) upon spawning, entering combat, or reaching specific health thresholds.
 
-**For Level/Stats Scaling see:** https://github.com/mama128/mod-global-scaling
+> **Want to scale creature levels and stats up to Level 80?** Check out **[mod-global-scaling](https://github.com/mama128/mod-global-scaling)**.
 
 ---
 
