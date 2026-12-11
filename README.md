@@ -80,7 +80,7 @@ Wipes the boss's threat table (`ResetAllThreat()`) on a repeating timer or as a 
 ### 9. Vanilla Immunities — TBC / WotLK Standardization & Elemental Immunity Neutralization (`EpicBosses.Immunities`)
 In Classic/Vanilla (`expansion == 0`), two opposite issues occur when running encounters on WotLK or scaled level 80 servers:
 1. Many dungeon bosses, rare elites, and even some raid bosses lack standardized `MechanicImmuneMask` flags in the database, allowing players to trivialize encounters via stuns, kiting, disarms, or hard crowd control.
-2. Many Vanilla creatures (such as Blackrock/Molten Core Fire Elementals, Ragnaros, Onyxia, or Nature/Frost/Shadow-immune mobs) have **hardcoded innate elemental school immunities** that completely lock out specific caster specs (Fire Mage, Frost Mage, Destruction Warlock, Elemental Shaman, etc.).
+2. Many Vanilla creatures (such as Blackrock/Molten Core Fire Elementals, Ragnaros, Old Onyxia, or Nature/Frost/Shadow-immune mobs) have **hardcoded innate elemental school immunities** that completely lock out specific caster specs (Fire Mage, Frost Mage, Destruction Warlock, Elemental Shaman, etc.).
 
 This system automatically upgrades **Vanilla Dungeon Bosses, Raid Bosses, World Bosses, Rare Elites (`rank == 2`), and custom `ForceBossCreatures`** to TBC/WotLK boss immunity standards (ignoring normal/elite trash adds, friendly NPCs, player pets, and triggers), and optionally **neutralizes natural elemental school immunities** on Vanilla creatures while keeping buff/aura immunities intact:
 
