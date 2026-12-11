@@ -131,6 +131,21 @@ EpicBosses.Immunities.Vanilla.Movement = 1
 # 5. Disarm Immunity (Warrior Disarm, Rogue Dismantle, Priest Psychic Horror Disarm, Chimera Scorpid)
 EpicBosses.Immunities.Vanilla.Disarm = 1
 
+# 6. Neutralize Natural Vanilla Elemental School Immunities
+#    Removes innate elemental spell school immunities on Vanilla (Expansion 0) creatures
+#    (e.g., Blackrock / Molten Core Fire Elementals, Ragnaros, Onyxia, Nature/Frost/Shadow-immune mobs).
+#    Buff and aura-based immunities (phase shields, Chromaggus Shimmer, Divine Shield, etc.) are preserved.
+EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 1
+
+#    Applies elemental immunity removal to regular Vanilla trash and elites as well as bosses.
+#    Set to 0 to only neutralize natural elemental immunities on Vanilla bosses.
+EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.AffectNonBosses = 1
+
+#    Bitmask of spell schools to strip natural immunities from:
+#      1 = Physical, 2 = Holy, 4 = Fire, 8 = Nature, 16 = Frost, 32 = Shadow, 64 = Arcane
+#    Default: 126 (2+4+8+16+32+64 = all magic/elemental schools; keeps Physical immunity untouched).
+EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.SchoolMask = 126
+
 # Additional Creature Entry IDs that should be treated as Bosses for immunity purposes
 # (e.g., untagged optional dungeon bosses & mini-bosses).
 # Format: "EntryID1,EntryID2,EntryID3"
@@ -241,8 +256,15 @@ EpicBosses.Immunities.ExcludedMovementCreatures = "15932,11583,15339,10363"
 # - 9568:  Overlord Wyrmthalak (LBRS - Classic Disarm target)
 # - 12017: Broodlord Lashlayer (BWL - Vulnerable to Disarm to mitigate Mortal Strike)
 # - 10429: Warchief Rend Blackhand (UBRS - Vulnerable to Disarm)
-# - 10363: General Drakkisath (UBRS - Conflagration tank swap / Disarm, fixed ID 10363)
+# - 10363: General Drakkisath (UBRS - Conflagration tank swap / Disarm)
 # - 10808: Timmy the Cruel (Stratholme - Enrage / Thrash counter-play)
 # - 15516: Battleguard Sartura (AQ40 - Disarmable during Whirlwind)
 # - 11382: Bloodlord Mandokir (Zul'Gurub - Disarmable to mitigate Enrage/Mortal Strike)
-EpicBosses.Immunities.ExcludedDisarmCreatures = "3975,9568,12017,10429,10363,10808,15516,11382"		
+EpicBosses.Immunities.ExcludedDisarmCreatures = "3975,9568,12017,10429,10363,10808,15516,11382"
+
+# ------------------------------------------------------------------------------
+# G. EXCLUDED FROM NATURAL ELEMENTAL IMMUNITY REMOVAL ONLY
+# ------------------------------------------------------------------------------
+# Vanilla creatures whose innate magic/elemental immunity is an intentional encounter mechanic:
+# - 15275: Emperor Vek'nilash (AQ40 - Twin Emperors: magic-immune twin; Vek'lor is physical-immune)
+EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
