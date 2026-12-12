@@ -268,3 +268,84 @@ EpicBosses.Immunities.ExcludedDisarmCreatures = "3975,9568,12017,10429,10363,108
 # Vanilla creatures whose innate magic/elemental immunity is an intentional encounter mechanic:
 # - 15275: Emperor Vek'nilash (AQ40 - Twin Emperors: magic-immune twin; Vek'lor is physical-immune)
 EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
+
+# ==============================================================================
+# 10. CONSTANT APPEARANCE OVERRIDE (PERMANENT MODEL, WEAPONS, SOUNDS & ANIMATIONS)
+# ==============================================================================
+# Constantly overrides a creature's model (even out of combat), automatically
+# applying the target model's native animations and sound effects, with optional
+# scale and visual weapon overrides.
+# Purely memory-based (zero database edits); disabling + `.reload config` restores
+# the original model, scale, and equipped weapons.
+#
+# Format: "CreatureID TargetModel [Scale] [WeaponMode] [MainHandID OffHandID RangedID], ..."
+#   TargetModel : Direct DisplayID (e.g., 21135), Creature Entry ID prefixed with 'e'
+#                 (e.g., e22917 to copy Illidan's model/scale/weapons), or 0 to keep
+#                 the creature's native model and only override scale/weapons.
+#   Scale       : Optional object scale override (0.0 = keep native/target scale).
+#   WeaponMode  : Optional visual weapon behavior:
+#                   0 = Keep the creature's original equipped weapons (default).
+#                   1 = Clear/hide all virtual weapons (ideal for models with built-in weapons).
+#                   2 = Copy the target creature's equipped weapons from creature_equip_template
+#                       (requires TargetModel formatted as eEntryID).
+#                   3 = Equip explicit custom ItemIDs (provide MainHandID [OffHandID] [RangedID]).
+#
+# Examples:
+# - Turn Illidan (22917) into Mannoroth's model (e11997), scale 1.2, hide Warglaives:
+#   "22917 e11997 1.2 1"
+# - Turn Mannoroth (11997) into Illidan (e22917) and copy Illidan's DB equipment:
+#   "11997 e22917 1.0 2"
+# - Turn Mannoroth (11997) into Illidan (e22917) and explicitly force Warglaives of Azzinoth (32837 / 32838):
+#   "11997 e22917 1.0 3 32837 32838 0"
+EpicBosses.Appearance.Enable = 1
+EpicBosses.Appearance = ""
+
+# ==============================================================================
+# 11. CREATURE RENAME & OPTIONAL TITLE (RP / CUSTOM ENCOUNTERS)
+# ==============================================================================
+# Renames any creature purely in server memory and client cache (nameplates,
+# target frame, tooltip, combat log, and yells) with zero database modifications.
+#
+# Format: "CreatureID|NewName, ..." OR "CreatureID|NewName|NewTitle, ..."
+#   - Omit the second '|' to keep the creature's native SubName/Title.
+#   - Include a trailing '|' (e.g. "22917|Mannoroth The Real|") to clear the native Title.
+#
+# Example:
+# EpicBosses.Rename = "22917|Mannoroth  The Real|The Destructor"
+EpicBosses.Rename.Enable = 1
+EpicBosses.Rename = ""
+
+# ==============================================================================
+# 12. CREATURE CLASSIFICATION / TYPE OVERRIDE (RAM-ONLY)
+# ==============================================================================
+# Overrides a creature's classification both in client tooltips and server gameplay
+# mechanics (Exorcism, Holy Wrath, Shackle Undead, Scare Beast, Hunter tracking, etc.).
+# Purely memory-based; disabling + `.reload config` restores the native DB type.
+#
+# Format: "CreatureID TypeID, ..."
+# CreatureType.dbc IDs:
+#   1 = Beast          2 = Dragonkin     3 = Demon         4 = Elemental
+#   5 = Giant          6 = Undead        7 = Humanoid      8 = Critter
+#   9 = Mechanical    10 = Not specified 11 = Totem       12 = Non-combat Pet
+#  13 = Gas Cloud
+#
+# Example (Set Entry 22917 to Demon [3] or Undead [6]):
+# EpicBosses.CreatureType = "22917 3"
+EpicBosses.CreatureType.Enable = 1
+EpicBosses.CreatureType = ""
+
+# ==============================================================================
+# 13. BLOCK NATIVE CREATURE AI (NATIVE SPELLS, ABILITIES & TEXTS)
+# ==============================================================================
+# Replaces the listed creatures' native C++ or SmartAI scripts in memory with a
+# clean melee-only combat AI (retains aggro, chasing, melee attacks, and evade reset).
+# Completely suppresses native spells, phase scripts, yells, says, and scripted sounds
+# so ONLY your custom EpicBosses settings (Spells, Yells, Sounds, Transmog, etc.) run.
+# Purely memory-based; disabling or removing an Entry + `.reload config` restores the
+# native AI once the creature is out of combat.
+#
+# Format: "CreatureID1, CreatureID2, ..."
+# Example:
+# EpicBosses.BlockNativeAI = "22917"
+EpicBosses.BlockNativeAI.Enable = 1
+EpicBosses.BlockNativeAI = ""
