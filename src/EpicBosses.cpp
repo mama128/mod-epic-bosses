@@ -4,11 +4,14 @@
  */
 
 #include "EpicBosses.hpp"
+#include "ScriptedCreature.h"
 #include "Opcodes.h"
 #include "Map.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "WorldPacket.h"
+#include "WorldSession.h"
+#include "ObjectMgr.h"
 #include "Random.h"
 #include "SpellDefines.h"
 #include "SpellInfo.h"
@@ -21,12 +24,132 @@
 #include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
+#include <atomic>
 #include <limits>
 #include <type_traits>
+#include <cmath>
+#include <functional>
+
+namespace
+{
+    class EpicBossCallbackEvent : public BasicEvent
+    {
+    public:
+        explicit EpicBossCallbackEvent(std::function<void()> callback)
+            : _callback(std::move(callback)) { }
+
+        bool Execute(uint64, uint32) override
+        {
+            if (_callback)
+                _callback();
+            return true;
+        }
+
+        bool IsDeletable() const override { return true; }
+
+    private:
+        std::function<void()> _callback;
+    };
+
+    // Clean melee-only AI used when BlockNativeAI is active:
+    // blocks all native spells, phases, yells, and scripted sounds while preserving standard aggro, chasing, melee, and evade.
+    class EpicBossBlankAI : public ScriptedAI
+    {
+    public:
+        explicit EpicBossBlankAI(Creature* creature) : ScriptedAI(creature) { }
+
+        void Reset() override { }
+
+        void UpdateAI(uint32 /*diff*/) override
+        {
+            if (!UpdateVictim())
+                return;
+
+            DoMeleeAttackIfReady();
+        }
+    };
+
+    WorldPacket BuildCustomCreatureQueryPacket(
+        CreatureTemplate const* ci,
+        uint32 entry,
+        std::string const& overrideName,
+        bool hasNameOverride,
+        std::string const& overrideSubName,
+        bool hasSubNameOverride,
+        uint32 overrideType,
+        bool hasTypeOverride,
+        LocaleConstant loc_idx)
+    {
+        std::string Name = ci->Name;
+        std::string Title = ci->SubName;
+
+        if (loc_idx >= LOCALE_enUS)
+        {
+            if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+            {
+                ObjectMgr::GetLocaleString(cl->Name, loc_idx, Name);
+                ObjectMgr::GetLocaleString(cl->Title, loc_idx, Title);
+            }
+        }
+
+        if (hasNameOverride)
+            Name = overrideName;
+
+        if (hasSubNameOverride)
+            Title = overrideSubName;
+
+        uint32 creatureType = hasTypeOverride ? overrideType : ci->type;
+
+        WorldPacket data(SMSG_CREATURE_QUERY_RESPONSE, 100);
+        data << uint32(entry);                                       // creature entry
+        data << Name;
+        data << uint8(0) << uint8(0) << uint8(0);                    // name2, name3, name4, always empty
+        data << Title;
+        data << ci->IconName;                                        // "Directions" for guard, string for Icons 2.3.0
+        data << uint32(ci->type_flags);                              // flags
+        data << uint32(creatureType);                                // CreatureType.dbc
+        data << uint32(ci->family);                                  // CreatureFamily.dbc
+        data << uint32(ci->rank);                                    // Creature Rank (elite, boss, etc.)
+        data << uint32(ci->KillCredit[0]);                           // new in 3.1, kill credit
+        data << uint32(ci->KillCredit[1]);                           // new in 3.1, kill credit
+        if (ci->GetModelByIdx(0))
+            data << uint32(ci->GetModelByIdx(0)->CreatureDisplayID); // Modelid1
+        else
+            data << uint32(0);
+        if (ci->GetModelByIdx(1))
+            data << uint32(ci->GetModelByIdx(1)->CreatureDisplayID); // Modelid2
+        else
+            data << uint32(0);
+        if (ci->GetModelByIdx(2))
+            data << uint32(ci->GetModelByIdx(2)->CreatureDisplayID); // Modelid3
+        else
+            data << uint32(0);
+        if (ci->GetModelByIdx(3))
+            data << uint32(ci->GetModelByIdx(3)->CreatureDisplayID); // Modelid4
+        else
+            data << uint32(0);
+        data << float(ci->ModHealth);                                // dmg/hp modifier
+        data << float(ci->ModMana);                                  // dmg/mana modifier
+        data << uint8(ci->RacialLeader);
+
+        CreatureQuestItemList const* items = sObjectMgr->GetCreatureQuestItemList(entry);
+        if (items)
+            for (std::size_t i = 0; i < MAX_CREATURE_QUEST_ITEMS; ++i)
+                data << (i < items->size() ? uint32((*items)[i]) : uint32(0));
+        else
+            for (std::size_t i = 0; i < MAX_CREATURE_QUEST_ITEMS; ++i)
+                data << uint32(0);
+
+        data << uint32(ci->movementId);                              // CreatureMovementInfo.dbc
+        return data;
+    }
+}
 
 namespace EpicBossConfig
 {
     std::shared_mutex ConfigMutex;
+    std::atomic<uint64> ConfigRevision(1);
+    std::atomic<bool> WorldStarted(false);
 
     bool Enable = true;
     bool AurasEnable = true;
@@ -37,6 +160,12 @@ namespace EpicBossConfig
     bool WeatherEnable = true;
     bool SpellsEnable = true;
     bool AggroResetEnable = true;
+
+    // RP / Encounter Overhaul Systems (100% RAM-Only, Fully Reversible)
+    bool AppearanceEnable = true;
+    bool RenameEnable = true;
+    bool CreatureTypeEnable = true;
+    bool BlockNativeAIEnable = true;
 
     // Vanilla Boss Immunities Configuration (TBC/WotLK Standardization)
     bool ImmunitiesEnable = true;
@@ -69,6 +198,11 @@ namespace EpicBossConfig
     std::map<uint32, std::vector<SpellData>> Spells;
     std::map<uint32, std::vector<AggroResetData>> AggroResets;
 
+    std::map<uint32, AppearanceData> Appearances;
+    std::map<uint32, RenameData> Renames;
+    std::map<uint32, uint32> CreatureTypes;
+    std::set<uint32> BlockNativeAICreatures;
+
     struct BossImmunityState
     {
         bool AppliedStunImmunity = false;
@@ -79,9 +213,41 @@ namespace EpicBossConfig
         uint8 RemovedNaturalSchoolMask = 0;
     };
 
+    struct CreatureRPState
+    {
+        bool Initialized = false;
+        uint32 OriginalNativeDisplayId = 0;
+        uint32 OriginalDisplayId = 0;
+        float OriginalScale = 1.0f;
+        uint32 OriginalVirtualItems[3] = { 0, 0, 0 };
+        std::string OriginalName;
+
+        bool AppearanceApplied = false;
+        bool ScaleApplied = false;
+        bool WeaponsModified = false;
+        bool NameApplied = false;
+        bool NativeAIBlocked = false;
+        bool QueryOverridden = false;
+        uint64 LastSyncedRevision = 0;
+    };
+
     std::shared_mutex ImmunityCacheMutex;
     std::unordered_map<uint64, BossImmunityState> ImmunityCache;
     std::unordered_set<uint64> ActiveEventCreatures;
+
+    // Protected strictly by RPStateMutex (leaf lock, never nested with ConfigMutex)
+    std::shared_mutex RPStateMutex;
+    std::unordered_map<uint64, CreatureRPState> RPStateCache;
+    std::unordered_set<uint64> ActiveSyncCreatures;
+
+    // Protected strictly by NativeTypeMutex (leaf lock, never nested)
+    std::mutex NativeTypeMutex;
+    std::unordered_map<uint32, uint32> NativeCreatureTypeBackup;
+
+    // Protected strictly by QuerySyncMutex (leaf lock, never nested; SendPacket always outside lock)
+    std::mutex QuerySyncMutex;
+    std::unordered_set<uint32> QueryModifiedEntries;
+    std::unordered_map<uint64, std::unordered_map<uint32, uint64>> PlayerSentQueryRevision;
 }
 
 template <typename T, typename = void>
@@ -195,6 +361,613 @@ static bool IsFriendlyOrCityNPC(Creature const* creature, CreatureTemplate const
     }
 
     return false;
+}
+
+// Resolves a creature's configured query overrides (Rename + CreatureType) without nested locks
+static void ResolveEntryQueryOverrides(
+    uint32 entry,
+    bool& outHasName,
+    std::string& outName,
+    bool& outHasSubName,
+    std::string& outSubName,
+    bool& outHasType,
+    uint32& outType)
+{
+    outHasName = false;
+    outHasSubName = false;
+    outHasType = false;
+    outType = 0;
+
+    std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+    if (!EpicBossConfig::Enable)
+        return;
+
+    if (EpicBossConfig::RenameEnable)
+    {
+        auto itRename = EpicBossConfig::Renames.find(entry);
+        if (itRename != EpicBossConfig::Renames.end())
+        {
+            outHasName = !itRename->second.Name.empty();
+            outName = itRename->second.Name;
+            outHasSubName = itRename->second.HasCustomSubName;
+            outSubName = itRename->second.SubName;
+        }
+    }
+
+    if (EpicBossConfig::CreatureTypeEnable)
+    {
+        auto itType = EpicBossConfig::CreatureTypes.find(entry);
+        if (itType != EpicBossConfig::CreatureTypes.end())
+        {
+            outHasType = true;
+            outType = itType->second;
+        }
+    }
+}
+
+// Applies or restores CreatureTemplate::type purely in server RAM (never modifies database)
+static void ApplyOrRevertRAMCreatureTypes()
+{
+    if (!EpicBossConfig::WorldStarted.load(std::memory_order_acquire))
+        return;
+
+    bool active = false;
+    std::map<uint32, uint32> configuredTypes;
+    std::set<uint32> activeQueryEntries;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        active = EpicBossConfig::Enable && EpicBossConfig::CreatureTypeEnable;
+        if (active)
+            configuredTypes = EpicBossConfig::CreatureTypes;
+
+        if (EpicBossConfig::Enable)
+        {
+            if (EpicBossConfig::RenameEnable)
+            {
+                for (auto const& kv : EpicBossConfig::Renames)
+                    activeQueryEntries.insert(kv.first);
+            }
+            if (EpicBossConfig::CreatureTypeEnable)
+            {
+                for (auto const& kv : EpicBossConfig::CreatureTypes)
+                    activeQueryEntries.insert(kv.first);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> typeLock(EpicBossConfig::NativeTypeMutex);
+
+        // 1. Restore all previously modified CreatureTemplate entries back to their original DB type in RAM
+        for (auto const& kv : EpicBossConfig::NativeCreatureTypeBackup)
+        {
+            if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(kv.first))
+                const_cast<CreatureTemplate*>(cInfo)->type = kv.second;
+        }
+
+        // 2. Apply active configured overrides in RAM (including DifficultyEntry variants)
+        if (active)
+        {
+            auto applyTypeToEntry = [&](uint32 entry, uint32 newType)
+            {
+                if (entry == 0)
+                    return;
+
+                if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(entry))
+                {
+                    if (EpicBossConfig::NativeCreatureTypeBackup.find(entry) == EpicBossConfig::NativeCreatureTypeBackup.end())
+                        EpicBossConfig::NativeCreatureTypeBackup[entry] = cInfo->type;
+
+                    const_cast<CreatureTemplate*>(cInfo)->type = newType;
+                }
+            };
+
+            for (auto const& kv : configuredTypes)
+            {
+                uint32 masterEntry = kv.first;
+                uint32 newType = kv.second;
+                applyTypeToEntry(masterEntry, newType);
+
+                if (CreatureTemplate const* masterInfo = sObjectMgr->GetCreatureTemplate(masterEntry))
+                {
+                    for (uint32 diffEntry : masterInfo->DifficultyEntry)
+                    {
+                        if (diffEntry != 0 && configuredTypes.find(diffEntry) == configuredTypes.end())
+                            applyTypeToEntry(diffEntry, newType);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> qLock(EpicBossConfig::QuerySyncMutex);
+        for (uint32 entry : activeQueryEntries)
+            EpicBossConfig::QueryModifiedEntries.insert(entry);
+        EpicBossConfig::PlayerSentQueryRevision.clear();
+    }
+}
+
+// Sends a single entry's custom or reverted SMSG_CREATURE_QUERY_RESPONSE to one player
+static void SendCreatureQueryOverrideToPlayer(Player* player, uint32 entry, uint64 currentRevision, bool forceSend)
+{
+    if (!player || !player->IsInWorld())
+        return;
+
+    WorldSession* session = player->GetSession();
+    if (!session)
+        return;
+
+    CreatureTemplate const* ci = sObjectMgr->GetCreatureTemplate(entry);
+    if (!ci)
+        return;
+
+    bool hasName = false, hasSubName = false, hasType = false;
+    std::string customName, customSubName;
+    uint32 customType = 0;
+    ResolveEntryQueryOverrides(entry, hasName, customName, hasSubName, customSubName, hasType, customType);
+
+    bool isOverridden = hasName || hasSubName || hasType;
+    uint64 playerGuid = player->GetGUID().GetRawValue();
+    bool shouldSend = false;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::QuerySyncMutex);
+        if (EpicBossConfig::PlayerSentQueryRevision.size() > 1000)
+            EpicBossConfig::PlayerSentQueryRevision.clear();
+
+        if (isOverridden)
+        {
+            EpicBossConfig::QueryModifiedEntries.insert(entry);
+            auto& sentMap = EpicBossConfig::PlayerSentQueryRevision[playerGuid];
+            auto it = sentMap.find(entry);
+            if (forceSend || it == sentMap.end() || it->second != currentRevision)
+            {
+                sentMap[entry] = currentRevision;
+                shouldSend = true;
+            }
+        }
+        else if (EpicBossConfig::QueryModifiedEntries.count(entry) > 0)
+        {
+            auto& sentMap = EpicBossConfig::PlayerSentQueryRevision[playerGuid];
+            auto it = sentMap.find(entry);
+            if (forceSend || it == sentMap.end() || it->second != currentRevision)
+            {
+                sentMap[entry] = currentRevision;
+                shouldSend = true;
+            }
+        }
+    }
+
+    if (!shouldSend)
+        return;
+
+    // If not overridden, ensure native CreatureType is sent (in case backup exists)
+    uint32 finalType = ci->type;
+    if (!hasType)
+    {
+        std::lock_guard<std::mutex> typeLock(EpicBossConfig::NativeTypeMutex);
+        auto itBackup = EpicBossConfig::NativeCreatureTypeBackup.find(entry);
+        if (itBackup != EpicBossConfig::NativeCreatureTypeBackup.end())
+            finalType = itBackup->second;
+    }
+
+    WorldPacket data = BuildCustomCreatureQueryPacket(
+        ci,
+        entry,
+        customName,
+        hasName,
+        customSubName,
+        hasSubName,
+        hasType ? customType : finalType,
+        true,
+        session->GetSessionDbLocaleIndex());
+    session->SendPacket(&data);
+}
+
+// Sends all currently active (or recently reverted) Rename/CreatureType entries to a player
+static void SyncAllActiveQueriesToPlayer(Player* player)
+{
+    if (!player || !player->IsInWorld())
+        return;
+
+    std::vector<uint32> entries;
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::QuerySyncMutex);
+        entries.assign(EpicBossConfig::QueryModifiedEntries.begin(), EpicBossConfig::QueryModifiedEntries.end());
+    }
+
+    if (entries.empty())
+        return;
+
+    uint64 currentRevision = EpicBossConfig::ConfigRevision.load(std::memory_order_acquire);
+    for (uint32 entry : entries)
+        SendCreatureQueryOverrideToPlayer(player, entry, currentRevision, false);
+}
+
+// Sends an entry's query response to nearby players on the creature's map
+static void SyncCreatureQueryToNearbyPlayers(Creature* creature, bool forceSend)
+{
+    if (!creature || !creature->IsInWorld())
+        return;
+
+    Map* map = creature->FindMap();
+    if (!map)
+        return;
+
+    uint32 entry = creature->GetEntry();
+    uint64 currentRevision = EpicBossConfig::ConfigRevision.load(std::memory_order_acquire);
+
+    Map::PlayerList const& players = map->GetPlayers();
+    for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
+    {
+        Player* player = itr->GetSource();
+        if (player && player->IsInWorld() && creature->IsWithinDistInMap(player, 200.0f))
+            SendCreatureQueryOverrideToPlayer(player, entry, currentRevision, forceSend);
+    }
+}
+
+// Applies or reverts Appearance, Rename, CreatureType query sync, and BlockNativeAI purely in RAM.
+// Must NEVER be called while holding ConfigMutex or RPStateMutex; safe to call from BasicEvent or OnCreatureAddWorld.
+static void ApplyOrRevertCreatureRPState(Creature* creature, bool allowAISwapNow)
+{
+    if (!creature || !creature->IsInWorld() || creature->IsCritter())
+        return;
+
+    CreatureTemplate const* cInfo = creature->GetCreatureTemplate();
+    if (!cInfo)
+        return;
+
+    uint64 guid = creature->GetGUID().GetRawValue();
+    uint32 masterEntry = creature->GetEntry();
+    uint32 templateEntry = cInfo->Entry;
+    uint64 currentRevision = EpicBossConfig::ConfigRevision.load(std::memory_order_acquire);
+
+    // 1. Snapshot all relevant config under ConfigMutex, then immediately release
+    bool modEnable = false;
+    bool hasAppearance = false;
+    AppearanceData appData{};
+    bool hasRename = false;
+    RenameData renameData{};
+    bool hasCreatureType = false;
+    bool shouldBlockAI = false;
+    bool hasActiveTransmogPhase = false;
+
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        modEnable = EpicBossConfig::Enable;
+
+        if (modEnable)
+        {
+            if (EpicBossConfig::AppearanceEnable)
+            {
+                auto itApp = FindBossEntry(EpicBossConfig::Appearances, creature);
+                if (itApp != EpicBossConfig::Appearances.end())
+                {
+                    hasAppearance = true;
+                    appData = itApp->second;
+                }
+            }
+
+            if (EpicBossConfig::RenameEnable)
+            {
+                auto itRen = FindBossEntry(EpicBossConfig::Renames, creature);
+                if (itRen != EpicBossConfig::Renames.end())
+                {
+                    hasRename = true;
+                    renameData = itRen->second;
+                }
+            }
+
+            if (EpicBossConfig::CreatureTypeEnable)
+            {
+                auto itType = FindBossEntry(EpicBossConfig::CreatureTypes, creature);
+                if (itType != EpicBossConfig::CreatureTypes.end())
+                    hasCreatureType = true;
+            }
+
+            if (EpicBossConfig::BlockNativeAIEnable)
+            {
+                shouldBlockAI = (EpicBossConfig::BlockNativeAICreatures.count(masterEntry) > 0) ||
+                                (EpicBossConfig::BlockNativeAICreatures.count(templateEntry) > 0);
+            }
+
+            if (EpicBossConfig::TransmogEnable && creature->IsInCombat())
+            {
+                auto itTmog = FindBossEntry(EpicBossConfig::Transmogs, creature);
+                if (itTmog != EpicBossConfig::Transmogs.end() &&
+                    creature->GetHealthPct() <= itTmog->second.HealthPct)
+                {
+                    hasActiveTransmogPhase = true;
+                }
+            }
+        }
+    }
+
+    // 2. Load or initialize the cached native baseline for this GUID
+    EpicBossConfig::CreatureRPState state;
+    bool hadCachedState = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+        auto it = EpicBossConfig::RPStateCache.find(guid);
+        if (it != EpicBossConfig::RPStateCache.end())
+        {
+            state = it->second;
+            hadCachedState = true;
+        }
+    }
+
+    bool needsAnyModification = hasAppearance || hasRename || hasCreatureType || shouldBlockAI;
+    if (!needsAnyModification && !hadCachedState)
+        return;
+
+    if (!state.Initialized)
+    {
+        state.Initialized = true;
+        state.OriginalNativeDisplayId = creature->GetNativeDisplayId();
+        state.OriginalDisplayId = creature->GetDisplayId();
+        state.OriginalScale = creature->GetFloatValue(OBJECT_FIELD_SCALE_X);
+        state.OriginalName = creature->GetName();
+        for (uint32 i = 0; i < 3; ++i)
+            state.OriginalVirtualItems[i] = creature->GetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i);
+    }
+
+    bool stateChanged = !hadCachedState;
+
+    // 3. Constant Appearance Override (DisplayID + optional Scale + optional WeaponMode)
+    if (hasAppearance)
+    {
+        uint32 targetDisplayId = 0;
+        float resolvedScale = appData.Scale;
+
+        if (appData.TargetID != 0)
+        {
+            if (appData.IsCreatureEntry)
+            {
+                if (CreatureTemplate const* srcTpl = sObjectMgr->GetCreatureTemplate(appData.TargetID))
+                {
+                    if (CreatureModel const* model = srcTpl->GetModelByIdx(0))
+                    {
+                        targetDisplayId = model->CreatureDisplayID;
+                        if (resolvedScale <= 0.0f && model->DisplayScale > 0.0f)
+                            resolvedScale = model->DisplayScale;
+                    }
+                }
+            }
+            else
+            {
+                targetDisplayId = appData.TargetID;
+            }
+        }
+
+        if (targetDisplayId != 0)
+        {
+            if (creature->GetNativeDisplayId() != targetDisplayId)
+                creature->SetNativeDisplayId(targetDisplayId);
+
+            // Preserve active in-combat phase transmog if Transmog is currently overriding DisplayId
+            if (!hasActiveTransmogPhase && creature->GetDisplayId() != targetDisplayId)
+                creature->SetDisplayId(targetDisplayId);
+
+            if (!state.AppearanceApplied)
+            {
+                state.AppearanceApplied = true;
+                stateChanged = true;
+            }
+        }
+        else if (state.AppearanceApplied)
+        {
+            if (state.OriginalNativeDisplayId != 0)
+                creature->SetNativeDisplayId(state.OriginalNativeDisplayId);
+            if (!hasActiveTransmogPhase && state.OriginalDisplayId != 0)
+                creature->SetDisplayId(state.OriginalDisplayId);
+
+            state.AppearanceApplied = false;
+            stateChanged = true;
+        }
+
+        if (resolvedScale > 0.0f)
+        {
+            if (std::abs(creature->GetFloatValue(OBJECT_FIELD_SCALE_X) - resolvedScale) > 0.001f)
+                creature->SetObjectScale(resolvedScale);
+
+            if (!state.ScaleApplied)
+            {
+                state.ScaleApplied = true;
+                stateChanged = true;
+            }
+        }
+        else if (state.ScaleApplied)
+        {
+            creature->SetObjectScale(state.OriginalScale);
+            state.ScaleApplied = false;
+            stateChanged = true;
+        }
+
+        if (appData.WeaponMode != 0)
+        {
+            uint32 targetItems[3] = { 0, 0, 0 };
+
+            if (appData.WeaponMode == 2 && appData.IsCreatureEntry && appData.TargetID > 0)
+            {
+                // Copy visual weapons from the target creature's creature_equip_template (RAM lookup only)
+                int8 equipId = 1;
+                EquipmentInfo const* einfo = sObjectMgr->GetEquipmentInfo(appData.TargetID, equipId);
+                if (!einfo)
+                {
+                    equipId = -1;
+                    einfo = sObjectMgr->GetEquipmentInfo(appData.TargetID, equipId);
+                }
+
+                if (einfo)
+                {
+                    for (uint32 i = 0; i < 3; ++i)
+                        targetItems[i] = einfo->ItemEntry[i];
+                }
+            }
+            else if (appData.WeaponMode == 3)
+            {
+                for (uint32 i = 0; i < 3; ++i)
+                    targetItems[i] = appData.CustomWeapons[i];
+            }
+            // WeaponMode == 1 leaves targetItems as { 0, 0, 0 } (hides all virtual weapons)
+
+            for (uint32 i = 0; i < 3; ++i)
+            {
+                if (creature->GetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i) != targetItems[i])
+                    creature->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i, targetItems[i]);
+            }
+
+            if (!state.WeaponsModified)
+            {
+                state.WeaponsModified = true;
+                stateChanged = true;
+            }
+        }
+        else if (state.WeaponsModified)
+        {
+            for (uint32 i = 0; i < 3; ++i)
+                creature->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i, state.OriginalVirtualItems[i]);
+
+            state.WeaponsModified = false;
+            stateChanged = true;
+        }
+    }
+    else
+    {
+        if (state.AppearanceApplied)
+        {
+            if (state.OriginalNativeDisplayId != 0)
+                creature->SetNativeDisplayId(state.OriginalNativeDisplayId);
+            if (!hasActiveTransmogPhase && state.OriginalDisplayId != 0)
+                creature->SetDisplayId(state.OriginalDisplayId);
+
+            state.AppearanceApplied = false;
+            stateChanged = true;
+        }
+
+        if (state.ScaleApplied)
+        {
+            creature->SetObjectScale(state.OriginalScale);
+            state.ScaleApplied = false;
+            stateChanged = true;
+        }
+
+        if (state.WeaponsModified)
+        {
+            for (uint32 i = 0; i < 3; ++i)
+                creature->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i, state.OriginalVirtualItems[i]);
+
+            state.WeaponsModified = false;
+            stateChanged = true;
+        }
+    }
+
+    // 4. Rename (Server-side WorldObject name + Client SMSG_CREATURE_QUERY_RESPONSE)
+    if (hasRename && !renameData.Name.empty())
+    {
+        if (creature->GetName() != renameData.Name)
+            creature->SetName(renameData.Name);
+
+        if (!state.NameApplied)
+        {
+            state.NameApplied = true;
+            stateChanged = true;
+        }
+    }
+    else if (state.NameApplied)
+    {
+        if (!state.OriginalName.empty())
+            creature->SetName(state.OriginalName);
+
+        state.NameApplied = false;
+        stateChanged = true;
+    }
+
+    // 5. Client Query Sync for Rename & CreatureType (and revert when removed/disabled)
+    bool needsQuerySync = hasRename || hasCreatureType;
+    if (needsQuerySync)
+    {
+        SyncCreatureQueryToNearbyPlayers(creature, state.LastSyncedRevision != currentRevision);
+        if (!state.QueryOverridden)
+        {
+            state.QueryOverridden = true;
+            stateChanged = true;
+        }
+    }
+    else if (state.QueryOverridden)
+    {
+        SyncCreatureQueryToNearbyPlayers(creature, true);
+        state.QueryOverridden = false;
+        stateChanged = true;
+    }
+
+    // 6. Block Native AI (Spells + Native Texts/Sounds) -> Swap safely outside UpdateAI and out of combat
+    if (shouldBlockAI != state.NativeAIBlocked)
+    {
+        auto performAISwap = [creature, guid, shouldBlockAI]()
+        {
+            if (!creature || !creature->IsInWorld() || !creature->IsAlive() || creature->IsInCombat())
+                return;
+
+            bool swapped = false;
+            if (shouldBlockAI)
+                swapped = creature->AIM_Initialize(new EpicBossBlankAI(creature));
+            else
+                swapped = creature->AIM_Initialize();
+
+            if (swapped)
+            {
+                std::unique_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+                auto it = EpicBossConfig::RPStateCache.find(guid);
+                if (it != EpicBossConfig::RPStateCache.end())
+                    it->second.NativeAIBlocked = shouldBlockAI;
+            }
+        };
+
+        if (allowAISwapNow && !creature->IsInCombat())
+        {
+            performAISwap();
+            if (shouldBlockAI != state.NativeAIBlocked)
+            {
+                // Refresh local flag from cache in case swap succeeded synchronously
+                std::shared_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+                auto it = EpicBossConfig::RPStateCache.find(guid);
+                if (it != EpicBossConfig::RPStateCache.end())
+                    state.NativeAIBlocked = it->second.NativeAIBlocked;
+                stateChanged = true;
+            }
+        }
+        else if (!creature->IsInCombat())
+        {
+            creature->m_Events.AddEvent(new EpicBossCallbackEvent(performAISwap), creature->m_Events.CalculateTime(50));
+        }
+    }
+
+    if (state.LastSyncedRevision != currentRevision)
+    {
+        state.LastSyncedRevision = currentRevision;
+        stateChanged = true;
+    }
+
+    if (stateChanged)
+    {
+        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+        if (state.AppearanceApplied ||
+            state.ScaleApplied ||
+            state.WeaponsModified ||
+            state.NameApplied ||
+            state.NativeAIBlocked ||
+            state.QueryOverridden ||
+            needsAnyModification)
+        {
+            EpicBossConfig::RPStateCache[guid] = state;
+        }
+        else
+        {
+            EpicBossConfig::RPStateCache.erase(guid);
+        }
+    }
 }
 
 static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
@@ -428,7 +1201,6 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
         ? static_cast<uint8>(EpicBossConfig::VanillaElementalImmunitySchoolMask & 0x7Fu)
         : 0u;
 
-    // Handle combined-mask entries (e.g., if core or script applied the whole spell_school_immune_mask at once)
     if (targetStripMask != 0)
     {
         if (nativeSchoolMask != 0 && (nativeSchoolMask & targetStripMask) != 0)
@@ -437,7 +1209,6 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
             creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, nativeSchoolMask, false);
             creature->ApplySpellImmune(placeholderSpellId, IMMUNITY_SCHOOL, nativeSchoolMask, false);
 
-            // Re-apply any native schools that were NOT targeted for removal (such as Physical immunity)
             uint32 keptNativeMask = nativeSchoolMask & ~static_cast<uint32>(targetStripMask);
             if (keptNativeMask != 0)
             {
@@ -468,8 +1239,6 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
 
         if ((targetStripMask & schoolBit) != 0)
         {
-            // Strip natural DB/template school immunities (id = 0 or placeholder UINT32_MAX).
-            // Buff and aura-based immunities are registered under their real SpellID (> 0 and < UINT32_MAX) and remain untouched.
             creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, false);
             creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, schoolBit, false);
             creature->ApplySpellImmune(placeholderSpellId, IMMUNITY_SCHOOL, schoolBit, false);
@@ -479,7 +1248,6 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
         }
         else if ((state.RemovedNaturalSchoolMask & schoolBit) != 0)
         {
-            // Restore natural DB school immunity if the option was disabled or the creature was excluded via .reload config
             if (hasNativeSchool)
                 creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, true);
         }
@@ -521,7 +1289,6 @@ static Player* SelectRandomAlivePlayer(Creature* creature, float range)
     for (auto itr = players.begin(); itr != players.end(); ++itr)
     {
         Player* player = itr->GetSource();
-        // Ensure target is alive, in combat, hostile to the boss, and within Line of Sight (prevents pulling through walls/floors)
         if (player && player->IsAlive() && !player->IsGameMaster() &&
             player->IsInCombat() && creature->IsHostileTo(player) &&
             creature->IsWithinDistInMap(player, range) && creature->IsWithinLOSInMap(player))
@@ -537,6 +1304,62 @@ static Player* SelectRandomAlivePlayer(Creature* creature, float range)
 }
 
 //--------------------------------------------------------------------------------------------------
+// Recursive Event: Live RP State Sync (Appearance, Rename, CreatureType, BlockNativeAI)
+// Keeps configured creatures synced with .reload config and nearby players.
+//--------------------------------------------------------------------------------------------------
+class EpicBossRPSyncEvent : public BasicEvent
+{
+public:
+    EpicBossRPSyncEvent(Creature* creature, uint64 guid) : _creature(creature), _guid(guid) { }
+
+    bool Execute(uint64 /*e_time*/, uint32 /*p_time*/) override
+    {
+        if (!_creature || !_creature->IsInWorld())
+        {
+            Cleanup();
+            return true;
+        }
+
+        if (_creature->IsAlive() && !_creature->isDead())
+            ApplyOrRevertCreatureRPState(_creature, true);
+
+        _creature->m_Events.AddEvent(new EpicBossRPSyncEvent(_creature, _guid), _creature->m_Events.CalculateTime(1000));
+        return true;
+    }
+
+    void Abort(uint64) override
+    {
+        Cleanup();
+    }
+
+private:
+    void Cleanup()
+    {
+        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+        EpicBossConfig::ActiveSyncCreatures.erase(_guid);
+    }
+
+    Creature* _creature;
+    uint64 _guid;
+};
+
+static void EnsureRPSyncEventAttached(Creature* creature)
+{
+    if (!creature)
+        return;
+
+    uint64 guid = creature->GetGUID().GetRawValue();
+    {
+        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+        if (EpicBossConfig::ActiveSyncCreatures.count(guid) > 0)
+            return;
+        EpicBossConfig::ActiveSyncCreatures.insert(guid);
+    }
+
+    creature->m_Events.AddEvent(new EpicBossRPSyncEvent(creature, guid), creature->m_Events.CalculateTime(1000));
+}
+
+//--------------------------------------------------------------------------------------------------
 // Recursive Event: Phase Transmog Check
 //--------------------------------------------------------------------------------------------------
 class EpicBossTransmogEvent : public BasicEvent
@@ -549,28 +1372,40 @@ public:
         if (!_creature || !_creature->IsInWorld() || !_creature->IsAlive())
             return true;
 
-        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-        if (!EpicBossConfig::Enable || !EpicBossConfig::TransmogEnable)
-            return true;
-
-        auto it = FindBossEntry(EpicBossConfig::Transmogs, _creature);
-        if (it == EpicBossConfig::Transmogs.end())
-            return true;
-
-        const TransmogData& data = it->second;
-
-        if (_creature->IsInCombat() && _creature->GetHealthPct() <= data.HealthPct)
+        bool active = false;
+        TransmogData data{};
         {
-            if (_creature->GetDisplayId() != data.NewDisplayID)
+            std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            if (EpicBossConfig::Enable && EpicBossConfig::TransmogEnable)
             {
-                _creature->SetDisplayId(data.NewDisplayID);
-                _creature->CastSpell(_creature, 24085, true);
+                auto it = FindBossEntry(EpicBossConfig::Transmogs, _creature);
+                if (it != EpicBossConfig::Transmogs.end())
+                {
+                    active = true;
+                    data = it->second;
+                }
             }
         }
-        else if (!_creature->IsInCombat() && _creature->GetHealthPct() >= 99.0f)
+
+        if (active)
         {
-            if (_creature->GetDisplayId() != _creature->GetNativeDisplayId())
-                _creature->DeMorph();
+            if (_creature->IsInCombat() && _creature->GetHealthPct() <= data.HealthPct)
+            {
+                if (_creature->GetDisplayId() != data.NewDisplayID)
+                {
+                    _creature->SetDisplayId(data.NewDisplayID);
+                    _creature->CastSpell(_creature, 24085, true);
+                }
+            }
+            else if (!_creature->IsInCombat() && _creature->GetHealthPct() >= 99.0f)
+            {
+                if (_creature->GetDisplayId() != _creature->GetNativeDisplayId())
+                    _creature->DeMorph();
+            }
+        }
+        else if (!_creature->IsInCombat() && _creature->GetDisplayId() != _creature->GetNativeDisplayId())
+        {
+            _creature->DeMorph();
         }
 
         _creature->m_Events.AddEvent(new EpicBossTransmogEvent(_creature), _creature->m_Events.CalculateTime(1000));
@@ -582,7 +1417,7 @@ private:
 };
 
 //--------------------------------------------------------------------------------------------------
-// Recursive Event: Custom Spells & Animations Check
+// Recursive Event: Custom Spells & Animations Check (Non-Intrusive Post-Cast Cooldown Cycle)
 //--------------------------------------------------------------------------------------------------
 struct RuntimeTimerState
 {
@@ -601,15 +1436,27 @@ public:
         if (!_creature || !_creature->IsInWorld() || !_creature->IsAlive())
             return true;
 
-        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-        if (!EpicBossConfig::Enable || !EpicBossConfig::SpellsEnable)
-            return true;
+        bool active = false;
+        std::vector<SpellData> spellList;
+        {
+            std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            if (EpicBossConfig::Enable && EpicBossConfig::SpellsEnable)
+            {
+                auto it = FindBossEntry(EpicBossConfig::Spells, _creature);
+                if (it != EpicBossConfig::Spells.end())
+                {
+                    active = true;
+                    spellList = it->second;
+                }
+            }
+        }
 
-        auto it = FindBossEntry(EpicBossConfig::Spells, _creature);
-        if (it == EpicBossConfig::Spells.end())
+        if (!active || spellList.empty())
+        {
+            _creature->m_Events.AddEvent(new EpicBossSpellEvent(_creature, _states), _creature->m_Events.CalculateTime(1000));
             return true;
+        }
 
-        const std::vector<SpellData>& spellList = it->second;
         if (_states.size() != spellList.size())
             _states.assign(spellList.size(), RuntimeTimerState{});
 
@@ -625,69 +1472,81 @@ public:
             return true;
         }
 
+        // Step 1: Advance all spell cooldowns by 1s (clamped at 0 so ready spells stay ready until cast succeeds)
         for (size_t i = 0; i < spellList.size(); ++i)
         {
-            const SpellData& spell = spellList[i];
-            RuntimeTimerState& state = _states[i];
-
-            if (state.CooldownRemainingMs > 1000)
-            {
-                state.CooldownRemainingMs -= 1000;
-                continue;
-            }
+            if (_states[i].CooldownRemainingMs > 1000)
+                _states[i].CooldownRemainingMs -= 1000;
             else
+                _states[i].CooldownRemainingMs = 0;
+        }
+
+        // Step 2: Never interrupt or overlap an ongoing cast/channel or fire while stunned/confused/fleeing
+        bool creatureBusy = _creature->HasUnitState(UNIT_STATE_CASTING) ||
+                            _creature->IsNonMeleeSpellCast(false) ||
+                            _creature->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING);
+
+        if (!creatureBusy)
+        {
+            // Step 3: Attempt ready spells (at most one successful cast per 1s tick to avoid GCD/cast collisions)
+            for (size_t i = 0; i < spellList.size(); ++i)
             {
-                state.CooldownRemainingMs = 0;
-            }
+                const SpellData& spell = spellList[i];
+                RuntimeTimerState& state = _states[i];
 
-            if (spell.IntervalMs == 0 && state.TriggeredOnce)
-                continue;
+                if (state.CooldownRemainingMs > 0)
+                    continue;
 
-            if (_creature->GetHealthPct() > spell.HealthPct)
-                continue;
+                if (spell.IntervalMs == 0 && state.TriggeredOnce)
+                    continue;
 
-            if (!spell.Triggered && _creature->HasUnitState(UNIT_STATE_CASTING))
-                continue;
+                if (_creature->GetHealthPct() > spell.HealthPct)
+                    continue;
 
-            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spell.SpellID);
-            if (!spellInfo)
-                continue;
+                SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spell.SpellID);
+                if (!spellInfo)
+                    continue;
 
-            Unit* target = nullptr;
-            if (spell.TargetType == 0)
-            {
-                target = _creature->GetVictim();
-            }
-            else if (spell.TargetType == 1)
-            {
-                target = _creature;
-            }
-            else if (spell.TargetType == 2)
-            {
-                target = SelectRandomAlivePlayer(_creature, 40.0f);
-                if (!target)
+                Unit* target = nullptr;
+                if (spell.TargetType == 0)
+                {
                     target = _creature->GetVictim();
+                }
+                else if (spell.TargetType == 1)
+                {
+                    target = _creature;
+                }
+                else if (spell.TargetType == 2)
+                {
+                    target = SelectRandomAlivePlayer(_creature, 40.0f);
+                    if (!target)
+                        target = _creature->GetVictim();
+                }
+
+                // Safety check: prevent casting an offensive/negative spell on self
+                if (target == _creature && !spellInfo->IsPositive())
+                    target = _creature->GetVictim();
+
+                if (!target || (target == _creature && !spellInfo->IsPositive()))
+                    continue;
+
+                SpellCastResult castResult = _creature->CastSpell(target, spell.SpellID, spell.Triggered);
+
+                // Only start the next cooldown cycle and play the emote if the cast actually succeeded.
+                // If blocked by GCD, range, LoS, silence, etc., CooldownRemainingMs remains 0 and retries next second.
+                if (castResult == SPELL_CAST_OK)
+                {
+                    if (spell.EmoteID > 0)
+                        _creature->HandleEmoteCommand(spell.EmoteID);
+
+                    if (spell.IntervalMs == 0)
+                        state.TriggeredOnce = true;
+                    else
+                        state.CooldownRemainingMs = spell.IntervalMs;
+
+                    break;
+                }
             }
-
-            // Safety check: prevent a boss from casting an offensive/negative spell on itself
-            // (e.g., if TargetType == 1 was misconfigured on an attack spell like Immolate)
-            if (target == _creature && !spellInfo->IsPositive())
-            {
-                target = _creature->GetVictim();
-            }
-
-            if (!target || (target == _creature && !spellInfo->IsPositive()))
-                continue;
-
-            if (spell.EmoteID > 0)
-                _creature->HandleEmoteCommand(spell.EmoteID);
-
-            _creature->CastSpell(target, spell.SpellID, spell.Triggered);
-
-            if (spell.IntervalMs == 0)
-                state.TriggeredOnce = true;
-            else
-                state.CooldownRemainingMs = spell.IntervalMs;
         }
 
         _creature->m_Events.AddEvent(new EpicBossSpellEvent(_creature, _states), _creature->m_Events.CalculateTime(1000));
@@ -713,15 +1572,27 @@ public:
         if (!_creature || !_creature->IsInWorld() || !_creature->IsAlive())
             return true;
 
-        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-        if (!EpicBossConfig::Enable || !EpicBossConfig::AggroResetEnable)
-            return true;
+        bool active = false;
+        std::vector<AggroResetData> resetList;
+        {
+            std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            if (EpicBossConfig::Enable && EpicBossConfig::AggroResetEnable)
+            {
+                auto it = FindBossEntry(EpicBossConfig::AggroResets, _creature);
+                if (it != EpicBossConfig::AggroResets.end())
+                {
+                    active = true;
+                    resetList = it->second;
+                }
+            }
+        }
 
-        auto it = FindBossEntry(EpicBossConfig::AggroResets, _creature);
-        if (it == EpicBossConfig::AggroResets.end())
+        if (!active || resetList.empty())
+        {
+            _creature->m_Events.AddEvent(new EpicBossAggroResetEvent(_creature, _states), _creature->m_Events.CalculateTime(1000));
             return true;
+        }
 
-        const std::vector<AggroResetData>& resetList = it->second;
         if (_states.size() != resetList.size())
             _states.assign(resetList.size(), RuntimeTimerState{});
 
@@ -788,218 +1659,445 @@ private:
     std::vector<RuntimeTimerState> _states;
 };
 
-//--------------------------------------------------------------------------------------------------
-// WorldScript: Configuration Loader
-//--------------------------------------------------------------------------------------------------
-void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool /*reload*/)
+static void AttachConfiguredCombatEvents(Creature* creature)
 {
-    std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+    if (!creature)
+        return;
 
-    EpicBossConfig::Enable            = sConfigMgr->GetOption<bool>("EpicBosses.Enable", true);
-    EpicBossConfig::AurasEnable       = sConfigMgr->GetOption<bool>("EpicBosses.Auras.Enable", true);
-    EpicBossConfig::SoundsEnable      = sConfigMgr->GetOption<bool>("EpicBosses.Sounds.Enable", true);
-    EpicBossConfig::CameraShakeEnable = sConfigMgr->GetOption<bool>("EpicBosses.CameraShake.Enable", true);
-    EpicBossConfig::TransmogEnable    = sConfigMgr->GetOption<bool>("EpicBosses.Transmog.Enable", true);
-    EpicBossConfig::YellsEnable       = sConfigMgr->GetOption<bool>("EpicBosses.Yells.Enable", true);
-    EpicBossConfig::WeatherEnable     = sConfigMgr->GetOption<bool>("EpicBosses.Weather.Enable", true);
-    EpicBossConfig::SpellsEnable      = sConfigMgr->GetOption<bool>("EpicBosses.Spells.Enable", true);
-    EpicBossConfig::AggroResetEnable  = sConfigMgr->GetOption<bool>("EpicBosses.AggroReset.Enable", true);
+    bool needTransmog = false;
+    bool needSpells = false;
+    size_t spellCount = 0;
+    bool needAggroReset = false;
+    size_t aggroCount = 0;
+    bool needRPSync = false;
 
-    // 9. Load Vanilla Boss Immunities Configuration (TBC/WotLK Standardization)
-    EpicBossConfig::ImmunitiesEnable                    = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Enable", true);
-    EpicBossConfig::VanillaBossStunImmunity             = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Stun", true);
-    EpicBossConfig::VanillaBossSilenceInterruptImmunity = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.SilenceInterrupt", true);
-    EpicBossConfig::VanillaBossCrowdControlImmunity     = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.CrowdControl", true);
-    EpicBossConfig::VanillaBossMovementImmunity         = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Movement", true);
-    EpicBossConfig::VanillaBossDisarmImmunity           = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Disarm", true);
-
-    EpicBossConfig::VanillaRemoveElementalImmunities                = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities", true);
-    EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.AffectNonBosses", true);
-    EpicBossConfig::VanillaElementalImmunitySchoolMask              = sConfigMgr->GetOption<uint32>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.SchoolMask", SPELL_SCHOOL_MASK_MAGIC);
-
-    EpicBossConfig::ForceBossCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ForceBossCreatures",
-        "7023,7274,7359,7603,7604,7605,7606,7607,7608,7797,13233,13596,9025,9026,9031,9041,9042,9056,9033,11143,17307,17536"));
-
-    EpicBossConfig::ImmunityExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedCreatures",
-        "15543,3673,3669,3670,3671"));
-
-    EpicBossConfig::StunImmunityExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedStunCreatures",
-        "10440,1853,15516"));
-
-    EpicBossConfig::SilenceInterruptExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedSilenceInterruptCreatures",
-        "15990,15953,15954,16065,16064,16062,16063,15263,15516,15341,15340,14517,14507,14510,14509,11380,12018,11988,12118,11518,4831,4832,7800,3977,3976,6487,4543,8929,9019,9017,9056,10811,10997,10438,10436,1853,10508,10503,10506,11486,11489,11492,9236,9736,7358,7271,7272,5721,5710,4275"));
-
-    EpicBossConfig::CrowdControlExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedCrowdControlCreatures",
-        "15299"));
-
-    EpicBossConfig::MovementExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedMovementCreatures",
-        "15932,11583,15339,10363"));
-
-    EpicBossConfig::DisarmExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedDisarmCreatures",
-        "3975,9568,12017,10429,10363,10808,15516,11382"));
-
-    EpicBossConfig::ElementalImmunityExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
-        "EpicBosses.Immunities.ExcludedElementalImmunityCreatures",
-        "15275"));
-
-    EpicBossConfig::Auras.clear();
-    EpicBossConfig::Sounds.clear();
-    EpicBossConfig::CameraShakes.clear();
-    EpicBossConfig::Transmogs.clear();
-    EpicBossConfig::Yells.clear();
-    EpicBossConfig::Weathers.clear();
-    EpicBossConfig::Spells.clear();
-    EpicBossConfig::AggroResets.clear();
-
-    // 1. Parse Auras
     {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Auras", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
-        {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, spellId = 0;
-            if (itemStream >> entry >> spellId)
-                EpicBossConfig::Auras[entry] = spellId;
-        }
-    }
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::Enable)
+            return;
 
-    // 2. Parse Sounds
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Sounds", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
-        {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, soundId = 0;
-            if (itemStream >> entry >> soundId)
-                EpicBossConfig::Sounds[entry] = soundId;
-        }
-    }
+        uint32 masterEntry = creature->GetEntry();
+        uint32 templateEntry = creature->GetCreatureTemplate() ? creature->GetCreatureTemplate()->Entry : masterEntry;
 
-    // 3. Parse Camera Shake
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.CameraShake", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
-        {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, shakeId = 0;
-            if (itemStream >> entry >> shakeId)
-                EpicBossConfig::CameraShakes[entry] = shakeId;
-        }
-    }
+        if (EpicBossConfig::TransmogEnable && FindBossEntry(EpicBossConfig::Transmogs, creature) != EpicBossConfig::Transmogs.end())
+            needTransmog = true;
 
-    // 4. Parse Transmog
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Transmog", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
+        if (EpicBossConfig::SpellsEnable)
         {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, displayId = 0;
-            float healthPct = 0.0f;
-            if (itemStream >> entry >> healthPct >> displayId)
-                EpicBossConfig::Transmogs[entry] = TransmogData{ healthPct, displayId };
-        }
-    }
-
-    // 5. Parse Yells
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Yells", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
-        {
-            std::string trimmed = TrimString(item);
-            size_t pipePos = trimmed.find('|');
-            if (pipePos != std::string::npos)
+            auto it = FindBossEntry(EpicBossConfig::Spells, creature);
+            if (it != EpicBossConfig::Spells.end() && !it->second.empty())
             {
+                needSpells = true;
+                spellCount = it->second.size();
+            }
+        }
+
+        if (EpicBossConfig::AggroResetEnable)
+        {
+            auto it = FindBossEntry(EpicBossConfig::AggroResets, creature);
+            if (it != EpicBossConfig::AggroResets.end() && !it->second.empty())
+            {
+                needAggroReset = true;
+                aggroCount = it->second.size();
+            }
+        }
+
+        needRPSync =
+            (EpicBossConfig::AppearanceEnable && FindBossEntry(EpicBossConfig::Appearances, creature) != EpicBossConfig::Appearances.end()) ||
+            (EpicBossConfig::RenameEnable && FindBossEntry(EpicBossConfig::Renames, creature) != EpicBossConfig::Renames.end()) ||
+            (EpicBossConfig::CreatureTypeEnable && FindBossEntry(EpicBossConfig::CreatureTypes, creature) != EpicBossConfig::CreatureTypes.end()) ||
+            (EpicBossConfig::BlockNativeAIEnable &&
+             (EpicBossConfig::BlockNativeAICreatures.count(masterEntry) > 0 ||
+              EpicBossConfig::BlockNativeAICreatures.count(templateEntry) > 0));
+    }
+
+    if (needRPSync)
+        EnsureRPSyncEventAttached(creature);
+
+    if (!needTransmog && !needSpells && !needAggroReset)
+        return;
+
+    uint64 guid = creature->GetGUID().GetRawValue();
+    {
+        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::ImmunityCacheMutex);
+        if (EpicBossConfig::ActiveEventCreatures.count(guid) > 0)
+            return;
+        EpicBossConfig::ActiveEventCreatures.insert(guid);
+    }
+
+    if (needTransmog)
+        creature->m_Events.AddEvent(new EpicBossTransmogEvent(creature), creature->m_Events.CalculateTime(1000));
+
+    if (needSpells)
+    {
+        std::vector<RuntimeTimerState> initialStates(spellCount);
+        creature->m_Events.AddEvent(new EpicBossSpellEvent(creature, initialStates), creature->m_Events.CalculateTime(1000));
+    }
+
+    if (needAggroReset)
+    {
+        std::vector<RuntimeTimerState> initialStates(aggroCount);
+        creature->m_Events.AddEvent(new EpicBossAggroResetEvent(creature, initialStates), creature->m_Events.CalculateTime(1000));
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// WorldScript: Configuration Loader & Startup Hook
+//--------------------------------------------------------------------------------------------------
+void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
+{
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+
+        EpicBossConfig::Enable            = sConfigMgr->GetOption<bool>("EpicBosses.Enable", true);
+        EpicBossConfig::AurasEnable       = sConfigMgr->GetOption<bool>("EpicBosses.Auras.Enable", true);
+        EpicBossConfig::SoundsEnable      = sConfigMgr->GetOption<bool>("EpicBosses.Sounds.Enable", true);
+        EpicBossConfig::CameraShakeEnable = sConfigMgr->GetOption<bool>("EpicBosses.CameraShake.Enable", true);
+        EpicBossConfig::TransmogEnable    = sConfigMgr->GetOption<bool>("EpicBosses.Transmog.Enable", true);
+        EpicBossConfig::YellsEnable       = sConfigMgr->GetOption<bool>("EpicBosses.Yells.Enable", true);
+        EpicBossConfig::WeatherEnable     = sConfigMgr->GetOption<bool>("EpicBosses.Weather.Enable", true);
+        EpicBossConfig::SpellsEnable      = sConfigMgr->GetOption<bool>("EpicBosses.Spells.Enable", true);
+        EpicBossConfig::AggroResetEnable  = sConfigMgr->GetOption<bool>("EpicBosses.AggroReset.Enable", true);
+
+        // RP / Encounter Overhaul Systems
+        EpicBossConfig::AppearanceEnable    = sConfigMgr->GetOption<bool>("EpicBosses.Appearance.Enable", true);
+        EpicBossConfig::RenameEnable        = sConfigMgr->GetOption<bool>("EpicBosses.Rename.Enable", true);
+        EpicBossConfig::CreatureTypeEnable  = sConfigMgr->GetOption<bool>("EpicBosses.CreatureType.Enable", true);
+        EpicBossConfig::BlockNativeAIEnable = sConfigMgr->GetOption<bool>("EpicBosses.BlockNativeAI.Enable", true);
+
+        // 9. Load Vanilla Boss Immunities Configuration (TBC/WotLK Standardization)
+        EpicBossConfig::ImmunitiesEnable                    = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Enable", true);
+        EpicBossConfig::VanillaBossStunImmunity             = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Stun", true);
+        EpicBossConfig::VanillaBossSilenceInterruptImmunity = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.SilenceInterrupt", true);
+        EpicBossConfig::VanillaBossCrowdControlImmunity     = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.CrowdControl", true);
+        EpicBossConfig::VanillaBossMovementImmunity         = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Movement", true);
+        EpicBossConfig::VanillaBossDisarmImmunity           = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Disarm", true);
+
+        EpicBossConfig::VanillaRemoveElementalImmunities                = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities", true);
+        EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.AffectNonBosses", true);
+        EpicBossConfig::VanillaElementalImmunitySchoolMask              = sConfigMgr->GetOption<uint32>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.SchoolMask", SPELL_SCHOOL_MASK_MAGIC);
+
+        EpicBossConfig::ForceBossCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ForceBossCreatures",
+            "7023,7274,7359,7603,7604,7605,7606,7607,7608,7797,13233,13596,9025,9026,9031,9041,9042,9056,9033,11143,17307,17536"));
+
+        EpicBossConfig::ImmunityExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedCreatures",
+            "15543,3673,3669,3670,3671"));
+
+        EpicBossConfig::StunImmunityExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedStunCreatures",
+            "10440,1853,15516"));
+
+        EpicBossConfig::SilenceInterruptExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedSilenceInterruptCreatures",
+            "15990,15953,15954,16065,16064,16062,16063,15263,15516,15341,15340,14517,14507,14510,14509,11380,12018,11988,12118,11518,4831,4832,7800,3977,3976,6487,4543,8929,9019,9017,9056,10811,10997,10438,10436,1853,10508,10503,10506,11486,11489,11492,9236,9736,7358,7271,7272,5721,5710,4275"));
+
+        EpicBossConfig::CrowdControlExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedCrowdControlCreatures",
+            "15299"));
+
+        EpicBossConfig::MovementExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedMovementCreatures",
+            "15932,11583,15339,10363"));
+
+        EpicBossConfig::DisarmExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedDisarmCreatures",
+            "3975,9568,12017,10429,10363,10808,15516,11382"));
+
+        EpicBossConfig::ElementalImmunityExcludedCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
+            "EpicBosses.Immunities.ExcludedElementalImmunityCreatures",
+            "15275"));
+
+        EpicBossConfig::Auras.clear();
+        EpicBossConfig::Sounds.clear();
+        EpicBossConfig::CameraShakes.clear();
+        EpicBossConfig::Transmogs.clear();
+        EpicBossConfig::Yells.clear();
+        EpicBossConfig::Weathers.clear();
+        EpicBossConfig::Spells.clear();
+        EpicBossConfig::AggroResets.clear();
+        EpicBossConfig::Appearances.clear();
+        EpicBossConfig::Renames.clear();
+        EpicBossConfig::CreatureTypes.clear();
+        EpicBossConfig::BlockNativeAICreatures.clear();
+
+        // 1. Parse Auras
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Auras", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, spellId = 0;
+                if (itemStream >> entry >> spellId)
+                    EpicBossConfig::Auras[entry] = spellId;
+            }
+        }
+
+        // 2. Parse Sounds
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Sounds", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, soundId = 0;
+                if (itemStream >> entry >> soundId)
+                    EpicBossConfig::Sounds[entry] = soundId;
+            }
+        }
+
+        // 3. Parse Camera Shake
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.CameraShake", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, shakeId = 0;
+                if (itemStream >> entry >> shakeId)
+                    EpicBossConfig::CameraShakes[entry] = shakeId;
+            }
+        }
+
+        // 4. Parse Transmog
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Transmog", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, displayId = 0;
+                float healthPct = 0.0f;
+                if (itemStream >> entry >> healthPct >> displayId)
+                    EpicBossConfig::Transmogs[entry] = TransmogData{ healthPct, displayId };
+            }
+        }
+
+        // 5. Parse Yells
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Yells", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::string trimmed = TrimString(item);
+                size_t pipePos = trimmed.find('|');
+                if (pipePos != std::string::npos)
+                {
+                    try
+                    {
+                        uint32 entry = static_cast<uint32>(std::stoul(TrimString(trimmed.substr(0, pipePos))));
+                        std::string text = TrimString(trimmed.substr(pipePos + 1));
+                        if (entry > 0 && !text.empty())
+                            EpicBossConfig::Yells[entry] = text;
+                    }
+                    catch (...) {}
+                }
+            }
+        }
+
+        // 6. Parse Weather
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Weather", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, type = 0;
+                float grade = 0.0f;
+                if (itemStream >> entry >> type >> grade)
+                    EpicBossConfig::Weathers[entry] = EpicBossWeatherData{ type, grade };
+            }
+        }
+
+        // 7. Parse Custom Boss Spells & Animations
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Spells", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, spellId = 0, intervalMs = 0, targetType = 0, emoteId = 0, triggeredInt = 1;
+                float healthPct = 100.0f;
+                if (itemStream >> entry >> spellId >> intervalMs >> healthPct >> targetType >> emoteId >> triggeredInt)
+                {
+                    SpellData data;
+                    data.SpellID    = spellId;
+                    data.IntervalMs = intervalMs;
+                    data.HealthPct  = healthPct;
+                    data.TargetType = targetType;
+                    data.EmoteID    = emoteId;
+                    data.Triggered  = (triggeredInt != 0);
+
+                    EpicBossConfig::Spells[entry].push_back(data);
+                }
+            }
+        }
+
+        // 8. Parse Boss Aggro / Threat Reset
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.AggroReset", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, intervalMs = 0, switchRandomInt = 1, emoteId = 0;
+                float healthPct = 100.0f;
+                if (itemStream >> entry >> intervalMs >> healthPct >> switchRandomInt >> emoteId)
+                {
+                    AggroResetData data;
+                    data.IntervalMs     = intervalMs;
+                    data.HealthPct      = healthPct;
+                    data.SwitchToRandom = (switchRandomInt != 0);
+                    data.EmoteID        = emoteId;
+
+                    EpicBossConfig::AggroResets[entry].push_back(data);
+                }
+            }
+        }
+
+        // 10. Parse Constant Appearance Overrides
+        // Format: "CreatureID TargetModel [Scale] [WeaponMode] [MainHandID OffHandID RangedID], ..."
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Appearance", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0;
+                std::string targetToken;
+                if (itemStream >> entry >> targetToken)
+                {
+                    if (entry == 0 || targetToken.empty())
+                        continue;
+
+                    AppearanceData data;
+                    try
+                    {
+                        if (targetToken[0] == 'e' || targetToken[0] == 'E')
+                        {
+                            data.IsCreatureEntry = true;
+                            data.TargetID = static_cast<uint32>(std::stoul(targetToken.substr(1)));
+                        }
+                        else
+                        {
+                            data.IsCreatureEntry = false;
+                            data.TargetID = static_cast<uint32>(std::stoul(targetToken));
+                        }
+                    }
+                    catch (...)
+                    {
+                        continue;
+                    }
+
+                    float scale = 0.0f;
+                    uint32 weaponModeInt = 0;
+                    if (itemStream >> scale)
+                    {
+                        data.Scale = scale;
+                        if (itemStream >> weaponModeInt)
+                        {
+                            data.WeaponMode = static_cast<uint8>(weaponModeInt <= 3 ? weaponModeInt : 0);
+                            if (data.WeaponMode == 3)
+                            {
+                                itemStream >> data.CustomWeapons[0];
+                                itemStream >> data.CustomWeapons[1];
+                                itemStream >> data.CustomWeapons[2];
+                            }
+                        }
+                    }
+
+                    if (data.TargetID > 0 || data.Scale > 0.0f || data.WeaponMode > 0)
+                        EpicBossConfig::Appearances[entry] = data;
+                }
+            }
+        }
+
+        // 11. Parse Creature Rename & Optional Title Overrides
+        // Format: "CreatureID|NewName" or "CreatureID|NewName|NewTitle"
+        {
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Rename", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
+            {
+                std::string trimmed = TrimString(item);
+                size_t firstPipe = trimmed.find('|');
+                if (firstPipe == std::string::npos)
+                    continue;
+
                 try
                 {
-                    uint32 entry = static_cast<uint32>(std::stoul(TrimString(trimmed.substr(0, pipePos))));
-                    std::string text = TrimString(trimmed.substr(pipePos + 1));
-                    if (entry > 0 && !text.empty())
-                        EpicBossConfig::Yells[entry] = text;
+                    uint32 entry = static_cast<uint32>(std::stoul(TrimString(trimmed.substr(0, firstPipe))));
+                    if (entry == 0)
+                        continue;
+
+                    std::string rest = trimmed.substr(firstPipe + 1);
+                    size_t secondPipe = rest.find('|');
+
+                    RenameData data;
+                    if (secondPipe != std::string::npos)
+                    {
+                        data.Name = TrimString(rest.substr(0, secondPipe));
+                        data.SubName = TrimString(rest.substr(secondPipe + 1));
+                        data.HasCustomSubName = true;
+                    }
+                    else
+                    {
+                        data.Name = TrimString(rest);
+                        data.HasCustomSubName = false;
+                    }
+
+                    if (!data.Name.empty() || data.HasCustomSubName)
+                        EpicBossConfig::Renames[entry] = data;
                 }
                 catch (...) {}
             }
         }
-    }
 
-    // 6. Parse Weather
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Weather", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
+        // 12. Parse Creature Classification / Type Overrides (CreatureType.dbc 1..13)
+        // Format: "CreatureID TypeID, ..."
         {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, type = 0;
-            float grade = 0.0f;
-            if (itemStream >> entry >> type >> grade)
-                EpicBossConfig::Weathers[entry] = EpicBossWeatherData{ type, grade };
-        }
-    }
-
-    // 7. Parse Custom Boss Spells & Animations
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.Spells", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
-        {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, spellId = 0, intervalMs = 0, targetType = 0, emoteId = 0, triggeredInt = 1;
-            float healthPct = 100.0f;
-            if (itemStream >> entry >> spellId >> intervalMs >> healthPct >> targetType >> emoteId >> triggeredInt)
+            std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.CreatureType", "");
+            std::stringstream ss(str);
+            std::string item;
+            while (std::getline(ss, item, ','))
             {
-                SpellData data;
-                data.SpellID    = spellId;
-                data.IntervalMs = intervalMs;
-                data.HealthPct  = healthPct;
-                data.TargetType = targetType;
-                data.EmoteID    = emoteId;
-                data.Triggered  = (triggeredInt != 0);
-
-                EpicBossConfig::Spells[entry].push_back(data);
+                std::stringstream itemStream(TrimString(item));
+                uint32 entry = 0, typeId = 0;
+                if (itemStream >> entry >> typeId)
+                {
+                    if (entry > 0 && typeId >= 1 && typeId <= 13)
+                        EpicBossConfig::CreatureTypes[entry] = typeId;
+                }
             }
         }
+
+        // 13. Parse Native AI Block List (Blocks native spells, abilities, yells, and scripted texts)
+        EpicBossConfig::BlockNativeAICreatures = ParseUInt32Set(
+            sConfigMgr->GetOption<std::string>("EpicBosses.BlockNativeAI", ""));
     }
 
-    // 8. Parse Boss Aggro / Threat Reset
-    {
-        std::string str = sConfigMgr->GetOption<std::string>("EpicBosses.AggroReset", "");
-        std::stringstream ss(str);
-        std::string item;
-        while (std::getline(ss, item, ','))
-        {
-            std::stringstream itemStream(TrimString(item));
-            uint32 entry = 0, intervalMs = 0, switchRandomInt = 1, emoteId = 0;
-            float healthPct = 100.0f;
-            if (itemStream >> entry >> intervalMs >> healthPct >> switchRandomInt >> emoteId)
-            {
-                AggroResetData data;
-                data.IntervalMs     = intervalMs;
-                data.HealthPct      = healthPct;
-                data.SwitchToRandom = (switchRandomInt != 0);
-                data.EmoteID        = emoteId;
+    EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
 
-                EpicBossConfig::AggroResets[entry].push_back(data);
-            }
-        }
-    }
+    if (reload)
+        ApplyOrRevertRAMCreatureTypes();
+}
+
+void Epic_Bosses_WorldScript::OnStartup()
+{
+    EpicBossConfig::WorldStarted.store(true, std::memory_order_release);
+    ApplyOrRevertRAMCreatureTypes();
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1011,50 +2109,26 @@ void Epic_Bosses_CreatureScript::OnCreatureAddWorld(Creature* creature)
         return;
 
     ApplyOrUpdateVanillaBossImmunities(creature);
+    ApplyOrRevertCreatureRPState(creature, false);
 
-    std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-    if (!EpicBossConfig::Enable)
-        return;
-
-    if (EpicBossConfig::AurasEnable)
+    uint32 spawnAuraSpellId = 0;
     {
-        auto it = FindBossEntry(EpicBossConfig::Auras, creature);
-        if (it != EpicBossConfig::Auras.end() && !creature->HasAura(it->second))
-            creature->CastSpell(creature, it->second, true);
-    }
-
-    uint64 guid = creature->GetGUID().GetRawValue();
-    {
-        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::ImmunityCacheMutex);
-        if (EpicBossConfig::ActiveEventCreatures.count(guid) > 0)
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::Enable)
             return;
-        EpicBossConfig::ActiveEventCreatures.insert(guid);
-    }
 
-    if (EpicBossConfig::TransmogEnable && FindBossEntry(EpicBossConfig::Transmogs, creature) != EpicBossConfig::Transmogs.end())
-    {
-        creature->m_Events.AddEvent(new EpicBossTransmogEvent(creature), creature->m_Events.CalculateTime(1000));
-    }
-
-    if (EpicBossConfig::SpellsEnable)
-    {
-        auto it = FindBossEntry(EpicBossConfig::Spells, creature);
-        if (it != EpicBossConfig::Spells.end())
+        if (EpicBossConfig::AurasEnable)
         {
-            std::vector<RuntimeTimerState> initialStates(it->second.size());
-            creature->m_Events.AddEvent(new EpicBossSpellEvent(creature, initialStates), creature->m_Events.CalculateTime(1000));
+            auto it = FindBossEntry(EpicBossConfig::Auras, creature);
+            if (it != EpicBossConfig::Auras.end())
+                spawnAuraSpellId = it->second;
         }
     }
 
-    if (EpicBossConfig::AggroResetEnable)
-    {
-        auto it = FindBossEntry(EpicBossConfig::AggroResets, creature);
-        if (it != EpicBossConfig::AggroResets.end())
-        {
-            std::vector<RuntimeTimerState> initialStates(it->second.size());
-            creature->m_Events.AddEvent(new EpicBossAggroResetEvent(creature, initialStates), creature->m_Events.CalculateTime(1000));
-        }
-    }
+    if (spawnAuraSpellId != 0 && !creature->HasAura(spawnAuraSpellId))
+        creature->CastSpell(creature, spawnAuraSpellId, true);
+
+    AttachConfiguredCombatEvents(creature);
 }
 
 void Epic_Bosses_CreatureScript::OnCreatureRemoveWorld(Creature* creature)
@@ -1063,9 +2137,16 @@ void Epic_Bosses_CreatureScript::OnCreatureRemoveWorld(Creature* creature)
         return;
 
     uint64 guid = creature->GetGUID().GetRawValue();
-    std::unique_lock<std::shared_mutex> lock(EpicBossConfig::ImmunityCacheMutex);
-    EpicBossConfig::ImmunityCache.erase(guid);
-    EpicBossConfig::ActiveEventCreatures.erase(guid);
+    {
+        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::ImmunityCacheMutex);
+        EpicBossConfig::ImmunityCache.erase(guid);
+        EpicBossConfig::ActiveEventCreatures.erase(guid);
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
+        EpicBossConfig::RPStateCache.erase(guid);
+        EpicBossConfig::ActiveSyncCreatures.erase(guid);
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1080,44 +2161,78 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
     if (!creature)
         return;
 
-    // Re-verify immunities on combat pull (ensures live .reload config changes take effect immediately)
+    // Re-verify immunities & RP state on combat pull (ensures live .reload config changes take effect)
     ApplyOrUpdateVanillaBossImmunities(creature);
+    ApplyOrRevertCreatureRPState(creature, false);
+    AttachConfiguredCombatEvents(creature);
 
-    std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-    if (!EpicBossConfig::Enable)
-        return;
+    uint32 auraSpellId = 0;
+    uint32 soundId = 0;
+    std::string yellText;
+    bool hasShake = false;
+    uint32 shakeId = 0;
+    bool hasWeather = false;
+    EpicBossWeatherData weatherData{};
 
-    // Re-apply cosmetic aura on combat pull in case a previous wipe/Reset() cleared all auras
-    if (EpicBossConfig::AurasEnable)
     {
-        auto itAura = FindBossEntry(EpicBossConfig::Auras, creature);
-        if (itAura != EpicBossConfig::Auras.end() && !creature->HasAura(itAura->second))
-            creature->CastSpell(creature, itAura->second, true);
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::Enable)
+            return;
+
+        if (EpicBossConfig::AurasEnable)
+        {
+            auto itAura = FindBossEntry(EpicBossConfig::Auras, creature);
+            if (itAura != EpicBossConfig::Auras.end())
+                auraSpellId = itAura->second;
+        }
+
+        if (EpicBossConfig::SoundsEnable)
+        {
+            auto it = FindBossEntry(EpicBossConfig::Sounds, creature);
+            if (it != EpicBossConfig::Sounds.end())
+                soundId = it->second;
+        }
+
+        if (EpicBossConfig::YellsEnable)
+        {
+            auto it = FindBossEntry(EpicBossConfig::Yells, creature);
+            if (it != EpicBossConfig::Yells.end())
+                yellText = it->second;
+        }
+
+        if (EpicBossConfig::CameraShakeEnable)
+        {
+            auto itShake = FindBossEntry(EpicBossConfig::CameraShakes, creature);
+            if (itShake != EpicBossConfig::CameraShakes.end())
+            {
+                hasShake = true;
+                shakeId = itShake->second;
+            }
+        }
+
+        if (EpicBossConfig::WeatherEnable)
+        {
+            auto itWeather = FindBossEntry(EpicBossConfig::Weathers, creature);
+            if (itWeather != EpicBossConfig::Weathers.end())
+            {
+                hasWeather = true;
+                weatherData = itWeather->second;
+            }
+        }
     }
 
-    if (EpicBossConfig::SoundsEnable)
-    {
-        auto it = FindBossEntry(EpicBossConfig::Sounds, creature);
-        if (it != EpicBossConfig::Sounds.end())
-            creature->PlayDirectSound(it->second);
-    }
+    if (auraSpellId != 0 && !creature->HasAura(auraSpellId))
+        creature->CastSpell(creature, auraSpellId, true);
 
-    if (EpicBossConfig::YellsEnable)
-    {
-        auto it = FindBossEntry(EpicBossConfig::Yells, creature);
-        if (it != EpicBossConfig::Yells.end())
-            creature->Yell(it->second, LANG_UNIVERSAL);
-    }
+    if (soundId != 0)
+        creature->PlayDirectSound(soundId);
 
-    auto itShake   = FindBossEntry(EpicBossConfig::CameraShakes, creature);
-    auto itWeather = FindBossEntry(EpicBossConfig::Weathers, creature);
-    bool hasShake   = EpicBossConfig::CameraShakeEnable && (itShake != EpicBossConfig::CameraShakes.end());
-    bool hasWeather = EpicBossConfig::WeatherEnable && (itWeather != EpicBossConfig::Weathers.end());
+    if (!yellText.empty())
+        creature->Yell(yellText, LANG_UNIVERSAL);
 
     if (hasShake || hasWeather)
     {
-        Map* map = creature->GetMap();
-        if (map)
+        if (Map* map = creature->GetMap())
         {
             auto const& players = map->GetPlayers();
             for (auto itr = players.begin(); itr != players.end(); ++itr)
@@ -1128,7 +2243,6 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
 
                 if (hasShake)
                 {
-                    uint32 shakeId = itShake->second;
                     WorldPacket data(SMSG_CAMERA_SHAKE, 8);
                     data << uint32(shakeId);
                     data << uint32(0);
@@ -1137,10 +2251,9 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
 
                 if (hasWeather)
                 {
-                    const EpicBossWeatherData& weather = itWeather->second;
                     WorldPacket data(SMSG_WEATHER, 9);
-                    data << uint32(weather.Type);
-                    data << float(weather.Grade);
+                    data << uint32(weatherData.Type);
+                    data << float(weatherData.Grade);
                     data << uint8(0);
                     player->GetSession()->SendPacket(&data);
                 }
@@ -1149,9 +2262,51 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
     }
 }
 
+//--------------------------------------------------------------------------------------------------
+// PlayerScript: Client Query Cache Synchronization for Rename & CreatureType
+//--------------------------------------------------------------------------------------------------
+void Epic_Bosses_PlayerScript::OnPlayerLogin(Player* player)
+{
+    if (!player)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::QuerySyncMutex);
+        EpicBossConfig::PlayerSentQueryRevision.erase(player->GetGUID().GetRawValue());
+    }
+
+    player->m_Events.AddEvent(new EpicBossCallbackEvent(
+        [player]()
+        {
+            if (player && player->IsInWorld())
+                SyncAllActiveQueriesToPlayer(player);
+        }
+    ), player->m_Events.CalculateTime(1200));
+}
+
+void Epic_Bosses_PlayerScript::OnPlayerMapChanged(Player* player)
+{
+    if (!player)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::QuerySyncMutex);
+        EpicBossConfig::PlayerSentQueryRevision.erase(player->GetGUID().GetRawValue());
+    }
+
+    player->m_Events.AddEvent(new EpicBossCallbackEvent(
+        [player]()
+        {
+            if (player && player->IsInWorld())
+                SyncAllActiveQueriesToPlayer(player);
+        }
+    ), player->m_Events.CalculateTime(1000));
+}
+
 void AddSC_mod_epic_bosses()
 {
     new Epic_Bosses_WorldScript();
     new Epic_Bosses_CreatureScript();
     new Epic_Bosses_UnitScript();
+    new Epic_Bosses_PlayerScript();
 }
