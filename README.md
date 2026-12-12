@@ -1,9 +1,9 @@
 # mod-epic-bosses (AzerothCore 3.3.5a)
 <img width="1024" height="506" alt="Banner" src="https://github.com/user-attachments/assets/0f1f4324-d777-44f3-b922-1fec5a327549" />
 
-**`mod-epic-bosses`** is a C++ module for **AzerothCore 3.3.5a (Wrath of the Lich King)** designed to enhance both immersion ("Game Feel") and combat strategies during boss or mob encounters.
+**`mod-epic-bosses`** is a C++ module for **AzerothCore 3.3.5a (Wrath of the Lich King)** designed to enhance immersion ("Game Feel"), combat encounters, and custom RP boss creation.
 
-Entirely driven by its configuration file (requiring no recompilation or database edits), this module allows you to attach visual, audio, and atmospheric effects as well as **custom spells, synchronized physical animations, threat/aggro resets, standardized TBC/WotLK boss immunities for Vanilla bosses, and natural Vanilla elemental immunity neutralization** to any creature (`EntryID`) upon spawning, entering combat, or reaching specific health thresholds.
+Entirely driven by its configuration file (requiring no recompilation or database edits), this module lets you attach visual, audio, and atmospheric effects, **non-intrusive custom spell rotations with synchronized animations, threat/aggro resets, standardized TBC/WotLK Vanilla boss immunities, natural Vanilla elemental immunity neutralization, and full RAM-only RP encounter overhauls (constant model & weapon swaps, custom names/titles, creature type overrides, and native AI blocking)** to any creature (`EntryID`).
 
 **For Level/Stats Scaling see:** https://github.com/mama128/mod-global-scaling
 
@@ -11,18 +11,18 @@ Entirely driven by its configuration file (requiring no recompilation or databas
 
 ## 🛡️ Non-Intrusive & Safe Architecture
 
-- **Zero Database or DBC Modifications:** Nothing is written to or altered in your `acore_world` database (`creature_template`, `smart_scripts`, etc.) or client `.dbc` files. All mechanics, immunities, and visual enhancements run purely in server memory (RAM) via AzerothCore C++ hooks, alongside existing SmartAI or C++ boss scripts.
-- **Full Reversibility:** If you disable the module, turn off an option, or remove a creature's `EntryID` from the `.conf` file, the creature reverts to its default Blizzlike behavior (preserving any native `MechanicImmuneMask` and restoring stripped `spell_school_immune_mask` flags from the database).
-- **Live Hot-Reloading (`.reload config`):** You can add, tweak, or disable spells, timers, effects, and immunity exclusions live in-game without restarting the `worldserver`.
+- **Zero Database or DBC Modifications:** Nothing is written to or altered in your `acore_world` database (`creature_template`, `creature_equip_template`, `smart_scripts`, etc.) or client `.dbc` files. All mechanics, immunities, visual/RP overrides, and AI swaps run purely in server memory (RAM) via AzerothCore C++ hooks.
+- **Full Reversibility:** Disabling the module, toggling off an individual system, or removing a creature's `EntryID` from the `.conf` file restores the creature back to its native Blizzlike state including original model, scale, weapons, name/title, `CreatureTemplate::type`, client query cache, native AI, and database immunities.
+- **Live Hot-Reloading (`.reload config`):** Add, tweak, or disable spells, timers, visual effects, immunity exclusions, and RP overrides live in-game without restarting `worldserver`.
 
 ---
 
 ## ✨ Key Features
 
-The module features **9 independent systems** that can be individually enabled, disabled, and customized in the `.conf` file:
+The module features **13 independent systems** that can be individually enabled, disabled, and customized in `mod_epic_bosses.conf`:
 
 ### 1. Spawn Cosmetic Auras (`EpicBosses.Auras`)
-Automatically applies a purely visual spell aura (`SpellID`) to the boss as soon as it spawns into the world (`OnCreatureAddWorld`).
+Automatically applies a purely visual spell aura (`SpellID`) to the boss as soon as it spawns into the world (`OnCreatureAddWorld`) and re-applies it on combat pull if cleared by a reset.
 - **Format:** `"CreatureID SpellID, CreatureID2 SpellID2"`
 - **Examples (Ragefire Chasm):** Intense Fire Aura (`46231`) on Taragaman (`11520`), Shadowform (`16567`) on Jergosh (`11518`), or Green Poison Aura (`33902`) on Bazzalan (`11519`).
 
@@ -36,7 +36,7 @@ Shakes the screen of all players within a **100-yard radius** around the boss up
 - **Format:** `"CreatureID ShakeType, CreatureID2 ShakeType2"` (Shake IDs range from `1` to `65`, where `65` is a heavy earthquake shake).
 
 ### 4. In-Combat Phase Transmogrification (`EpicBosses.Transmog`)
-Monitors the boss's health every second (`1000 ms`) and dynamically transforms its model (`DisplayID`) when dropping below a configured HP percentage threshold, accompanied by a visual transformation flash (`Spell 24085`). Automatically restores the boss's native model if the encounter resets/wipes.
+Monitors the boss's health every second (`1000 ms`) and dynamically transforms its model (`DisplayID`) when dropping below a configured HP percentage threshold, accompanied by a visual transformation flash (`Spell 24085`). Automatically restores the creature's native (or `Appearance`-overridden) model if the encounter resets/wipes.
 - **Format:** `"CreatureID HealthPct NewDisplayID, CreatureID2 HealthPct2 NewDisplayID2"`
 - **Examples:** Taragaman (`11520`) transforms into a Giant Doomguard (`10469`) at `50.0%` HP; Jergosh (`11518`) transforms into a Voidwalker (`4609`) at `40.0%` HP.
 
@@ -52,18 +52,19 @@ Instantly changes the weather for all players within a **100-yard radius** when 
 - *(Note: Weather effects are rendered by the client in outdoor zones and open-sky instances such as Zul'Gurub or Ruins of Ahn'Qiraj).*
 
 ### 7. Custom Boss Spells & Animations (`EpicBosses.Spells`)
-Allows you to customize enemy combat strategies by assigning **multiple active spells/abilities** and **synchronized physical animations** (`EmoteID`) to any boss or mob. You can list the same `CreatureID` multiple times to build a full custom rotation.
+Assigns **multiple active spells/abilities** and **synchronized physical animations** (`EmoteID`) to any boss or mob without disrupting native combat cycles. You can list the same `CreatureID` multiple times to build a full custom rotation.
+- **Non-Intrusive Post-Cast Cooldown Cycle:** Custom spells never interrupt an ongoing cast/channel or fire while the creature is stunned/confused/fleeing. If a spell is ready while the creature is busy (casting, on GCD, out of range/LoS, silenced, etc.), it stays queued and retries every second until it succeeds (`SPELL_CAST_OK`). The next `IntervalMs` cooldown starts **after** a successful cast (at most one custom spell fires per 1-second tick), and the emote only plays when the spell actually lands.
 - **Format:** `"CreatureID SpellID IntervalMs HealthPct TargetType EmoteID Triggered, ..."`
 
 | Parameter | Description | Values / Examples |
 | :--- | :--- | :--- |
 | **CreatureID** | Creature Entry ID | e.g., `11520` (Taragaman) |
 | **SpellID** | Spell ID from `Spell.dbc` | e.g., `27577` (Charge), `8599` (Enrage), `16727` (War Stomp) |
-| **IntervalMs** | Cooldown timer in milliseconds | e.g., `12000` (every 12s), or `0` for a **one-time phase cast** |
+| **IntervalMs** | Minimum cooldown after each cast (ms) | e.g., `12000` (12s after cast succeeds), or `0` for a **one-time phase cast** |
 | **HealthPct** | HP% threshold to start casting | `100.0` (entire fight), `30.0` (only when HP% is `<= 30%`) |
 | **TargetType** | Target selection logic | `0` = Current Victim (Tank), `1` = Self, `2` = Random Alive Player (40 yds) |
 | **EmoteID** | Forced physical body animation | `0` = Native spell anim, `15` = Roar, `18` = 2H Slam, `53` = Directed Cast, `54` = Omni Cast |
-| **Triggered** | Cast behavior | `0` = Normal cast (uses cast bar), `1` = Instant cast (great when paired with `EmoteID`) |
+| **Triggered** | Cast behavior | `0` = Normal cast (uses cast bar & GCD), `1` = Instant cast (still waits if creature is already casting) |
 
 ### 8. Boss Aggro / Threat Reset (`EpicBosses.AggroReset`)
 Wipes the boss's threat table (`ResetAllThreat()`) on a repeating timer or as a one-time phase transition, with an option to immediately force the boss onto a random nearby player.
@@ -99,9 +100,42 @@ This system automatically upgrades **Vanilla Dungeon Bosses, Raid Bosses, World 
 
 ---
 
+### 10. Constant Appearance & Weapon Override (`EpicBosses.Appearance`)
+Permanently overrides a creature's model **even out of combat** (unlike `Transmog`, which only triggers at an HP threshold in combat). Because the WoW 3.3.5a client binds skeletal animations and creature voice/sound sets to the `DisplayID`, the transformed creature automatically adopts the new model's animations and sound effects.
+- **Format:** `"CreatureID TargetModel [Scale] [WeaponMode] [MainHandID OffHandID RangedID], ..."`
+
+| Parameter | Description | Values / Examples |
+| :--- | :--- | :--- |
+| **CreatureID** | Creature Entry ID to transform | e.g., `22917` (Illidan) or `11997` (Mannoroth) |
+| **TargetModel** | New model source | Direct `DisplayID` (e.g., `21135`), Creature Entry prefixed with `e` (e.g., `e11997` to copy model & scale), or `0` to keep the native model and only change scale/weapons |
+| **Scale** | Optional scale override | `0.0` = keep native/target scale, or custom float (e.g., `1.2`) |
+| **WeaponMode** | Optional visual weapon override | `0` = Keep original weapons, `1` = Hide/clear all weapons, `2` = Copy weapons from `eEntryID` (`creature_equip_template`), `3` = Equip custom ItemIDs (`MainHandID [OffHandID] [RangedID]`) |
+
+- **Examples:**
+  - Turn Illidan (`22917`) into Mannoroth's model (`e11997`), scale `1.2`, and hide the Warglaives: `"22917 e11997 1.2 1"`
+  - Turn Mannoroth (`11997`) into Illidan (`e22917`) and force the Warglaives of Azzinoth (`32837` / `32838`): `"11997 e22917 1.0 3 32837 32838 0"`
+
+### 11. Creature Rename & Optional Title (`EpicBosses.Rename`)
+Renames any creature purely in server RAM and pushes `SMSG_CREATURE_QUERY_RESPONSE` packets to players so nameplates, target frames, tooltips, combat logs, and yells display the custom name and optional `<Title>`.
+- **Format:** `"CreatureID|NewName, ..."` or `"CreatureID|NewName|NewTitle, ..."`
+  - Omit the second `|` to keep the creature's native subname/title.
+  - End with a trailing `|` (e.g., `"22917|Mannoroth the Destructor|"`) to clear the native title.
+
+### 12. Creature Classification / Type Override (`EpicBosses.CreatureType`)
+Overrides a creature's classification (`CreatureTemplate::type`) purely in server RAM and syncs client tooltips via `SMSG_CREATURE_QUERY_RESPONSE`. Server-side combat mechanics that check creature type (*Exorcism*, *Holy Wrath*, *Shackle Undead*, *Scare Beast*, *Turn Evil*, Hunter tracking, etc.) work automatically with the new type.
+- **Format:** `"CreatureID TypeID, ..."`
+- **Valid `CreatureType.dbc` IDs:** `1` = Beast, `2` = Dragonkin, `3` = Demon, `4` = Elemental, `5` = Giant, `6` = Undead, `7` = Humanoid, `8` = Critter, `9` = Mechanical, `10` = Not specified, `11` = Totem, `12` = Non-combat Pet, `13` = Gas Cloud.
+
+### 13. Block Native Creature AI (`EpicBosses.BlockNativeAI`)
+Replaces listed creatures' native C++ or SmartAI scripts in memory with a clean melee-only AI (retaining standard aggro, chasing, melee attacks, and evade reset). Suppresses all native spells, phases, yells, and scripted sounds so **only** your configured `EpicBosses` abilities, yells, sounds, and phase morphs run ideal for rebuilding historical or custom RP encounters on top of existing creatures.
+- **Format:** `"CreatureID1, CreatureID2, ..."`
+- *(Note: When disabled or removed via `.reload config`, the creature's native AI is automatically re-initialized once it is out of combat.)*
+
+---
+
 ## ⚙️ Configuration Example
 
-Below is a full example setup for **Ragefire Chasm** bosses (`Oggleflint 11517`, `Jergosh 11518`, `Bazzalan 11519`, `Taragaman 11520`) along with the **Vanilla Boss Immunities & Elemental Neutralization** configuration:
+Below is an example combining **Ragefire Chasm** boss enhancements, **Vanilla Boss Immunities**, and an **RP Boss Overhaul** (re-imagining Entry `22917` as *Mannoroth the Destructor* with custom spells and blocked native AI):
 
 ```ini
 [worldserver]
@@ -159,24 +193,41 @@ EpicBosses.Immunities.ExcludedCrowdControlCreatures = "15299"
 EpicBosses.Immunities.ExcludedMovementCreatures = "15932,11583,15339,10363"
 EpicBosses.Immunities.ExcludedDisarmCreatures = "3975,9568,12017,10429,10363,10808,15516,11382"
 EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
+
+# 10. Constant Appearance & Weapons (CreatureID TargetModel [Scale] [WeaponMode] [MainHand OffHand Ranged])
+EpicBosses.Appearance.Enable = 1
+EpicBosses.Appearance = "22917 e11997 1.2 1"
+
+# 11. Creature Rename & Optional Title (CreatureID|NewName[|NewTitle])
+EpicBosses.Rename.Enable = 1
+EpicBosses.Rename = "22917|Mannoroth|The Destructor"
+
+# 12. Creature Classification / Type Override (CreatureID TypeID [1-13])
+EpicBosses.CreatureType.Enable = 1
+EpicBosses.CreatureType = "22917 3"
+
+# 13. Block Native Creature AI (CreatureID1, CreatureID2, ...)
+EpicBosses.BlockNativeAI.Enable = 1
+EpicBosses.BlockNativeAI = "22917"
 ```
 
 ---
 
 ## 🔄 Disabling or Modifying Features Live In-Game
 
-You can disable the entire module, toggle specific mechanics, or add a creature to an immunity exclusion list at any time without restarting the server:
+You can disable the entire module, toggle individual systems, or adjust RP overrides and immunity exclusions at any time without restarting the server:
 
 1. Open `mod_epic_bosses.conf` inside your server's `configs/modules/` directory.
-2. Set `EpicBosses.Enable = 0` to turn off the entire module, or set any specific feature toggle to `0` (e.g., `EpicBosses.Spells.Enable = 0`, `EpicBosses.Immunities.Enable = 0`, or `EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 0`).
+2. Set `EpicBosses.Enable = 0` to turn off the entire module, or disable any specific toggle (e.g., `EpicBosses.Spells.Enable = 0`, `EpicBosses.Appearance.Enable = 0`, `EpicBosses.BlockNativeAI.Enable = 0`, or `EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 0`).
 3. In-game, run the GM command:
    ```text
    .reload config
    ```
 4. **Immediate Effect:**
-   - All active combat timers (spells, phase checks, aggro resets) check the configuration state every second and stop immediately.
-   - **Immunities & Elemental Neutralization** are automatically re-evaluated both on spawn (`OnCreatureAddWorld`) and as soon as a creature enters combat (`OnUnitEnterCombat`), meaning any toggle or exclusion changed via `.reload config` takes effect on the very next pull while preserving/restoring native database immunities.
-   - If an already-spawned boss currently has a spawn aura or phase morph applied, targeting it and typing `.respawn` resets its visual state back to normal.
+   - **Combat Timers (`Spells`, `Transmog`, `AggroReset`):** Check config state every second and stop or update immediately.
+   - **RP Overrides (`Appearance`, `Rename`, `CreatureType`, `BlockNativeAI`):** Already-tracked creatures sync or cleanly revert their model, scale, weapons, name/title, client query cache, RAM `CreatureType`, and native AI (once out of combat) within 1 second. If you add a brand-new `EntryID` to a creature that was already spawned, target it and run `.respawn` (or engage it once) to attach live tracking.
+   - **Immunities & Elemental Neutralization:** Automatically re-evaluated on spawn (`OnCreatureAddWorld`) and on combat pull (`OnUnitEnterCombat`), preserving or restoring native database immunities.
+   - If an already-spawned boss still displays a spawn cosmetic aura after disabling `Auras`, targeting it and typing `.respawn` resets its visual state back to normal.
 
 ---
 
@@ -189,4 +240,4 @@ You can disable the entire module, toggle specific mechanics, or add a creature 
    ```
 2. Re-run CMake and compile your AzerothCore solution.
 3. Copy `conf/mod_epic_bosses.conf.dist` into your server's `configs/modules/` folder and rename it to `mod_epic_bosses.conf`.
-4. Edit `mod_epic_bosses.conf` to customize your bosses and reload changes live in-game at any time using `.reload config`.
+4. Edit `mod_epic_bosses.conf` to customize your encounters and reload changes live in-game at any time using `.reload config`.
