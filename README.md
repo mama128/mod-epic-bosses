@@ -6,7 +6,9 @@
 
 Entirely driven by its configuration file (requiring no recompilation or database edits), this module lets you attach visual, audio, and atmospheric effects, **non-intrusive custom spell rotations with synchronized animations, threat/aggro resets, standardized TBC/WotLK Vanilla boss immunities, natural Vanilla elemental immunity neutralization, and full RAM-only RP encounter overhauls (constant model & weapon swaps, custom names/titles, creature type overrides, and native AI blocking)** to any creature (`EntryID`).
 
-**For Level/Stats Scaling see:** https://github.com/mama128/mod-global-scaling
+> **Want to scale enemy levels, stats, quest XP, and loot money across Vanilla, TBC, and WotLK?** Check out **[mod-global-scaling](https://github.com/mama128/mod-global-scaling)**.
+
+> 📋 **Recent Changes:** See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
 ---
 
