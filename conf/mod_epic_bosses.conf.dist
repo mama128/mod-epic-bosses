@@ -301,12 +301,12 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 #                   3 = Force custom weapons by ItemID (add: MainHandID [OffHandID] [RangedID]).
 #
 # Examples:
-# - Turn Taragaman the Hungerer  (11520) into Mannoroth via NPC Entry (e11997), scale 1.2, hide Sword:
-#   "11520 e11997 1.2 1"
-# - Turn Mannoroth (11997) into Taragaman the Hungerer  via DisplayID (11520) and force Warglaives of Azzinoth (32837 / 32838):
-#   "11997 21135 1.0 3 32837 32838 0"
-# - Turn Mannoroth (11997) into Taragaman the Hungerer  via NPC Entry (e11520), copy default scale (0.0) & DB weapons (2):
-#   "11997 e11520 0.0 2"
+# - Turn Taragaman the Hungerer  (11520) into Mannoroth via NPC Entry (e17880), scale 1.2, hide Sword:
+#   "11520 e17880 1.2 1"
+# - Turn Mannoroth (17880) into Taragaman the Hungerer  via DisplayID (11520) and force Warglaives of Azzinoth (32837 / 32838):
+#   "17880 21135 1.0 3 32837 32838 0"
+# - Turn Mannoroth (17880) into Taragaman the Hungerer  via NPC Entry (e11520), copy default scale (0.0) & DB weapons (2):
+#   "17880 e11520 0.0 2"
 # - Keep Taragaman the Hungerer 's (11520) native model (0), resize to 1.5, and hide his weapons (1):
 #   "11520 0 1.5 1"
 EpicBosses.Appearance.Enable = 1
