@@ -234,6 +234,20 @@ You can disable the entire module, toggle individual systems, or adjust RP overr
 
 ---
 
+## 🖼️ Showcase
+
+<details>
+<summary><b>Click to view in-game screenshots</b></summary>
+
+<br>
+
+<img width="4096" height="2021" alt="1" src="https://github.com/user-attachments/assets/d306ce87-0018-465c-a21b-c08bd66d1a94" />
+<img width="4096" height="2012" alt="2" src="https://github.com/user-attachments/assets/facae836-2405-464a-a11e-77b45b314cb6" />
+
+</details>
+
+---
+
 ## 🛠️ Installation & Usage
 
 1. Clone or copy the `mod-epic-bosses` directory into your AzerothCore `modules/` folder:
