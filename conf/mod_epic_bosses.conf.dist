@@ -279,24 +279,36 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 # the original model, scale, and equipped weapons.
 #
 # Format: "CreatureID TargetModel [Scale] [WeaponMode] [MainHandID OffHandID RangedID], ..."
-#   TargetModel : Direct DisplayID (e.g., 21135), Creature Entry ID prefixed with 'e'
-#                 (e.g., e22917 to copy Illidan's model/scale/weapons), or 0 to keep
-#                 the creature's native model and only override scale/weapons.
-#   Scale       : Optional object scale override (0.0 = keep native/target scale).
+#
+#   CreatureID  : Entry ID of the creature you want to modify (shown by `.npc info`).
+#
+#   TargetModel : Choose ONE of the 3 formats below:
+#                   - DisplayID (number only, e.g., 21135):
+#                       Applies a 3D model directly (same ID used with the GM command `.morph`).
+#                       Best for picking a specific skin/variant or models with no NPC entry.
+#                   - eEntryID ('e' + Creature Entry ID, e.g., e22917):
+#                       Copies the model from another existing NPC in creature_template
+#                       (also copies its default scale if Scale = 0.0, and enables WeaponMode = 2).
+#                   - 0:
+#                       Keeps the creature's native 3D model (use this to change only Scale or Weapons).
+#
+#   Scale       : Optional size override (0.0 = keep native/copied scale, e.g., 1.2 = 120% size).
+#
 #   WeaponMode  : Optional visual weapon behavior:
 #                   0 = Keep the creature's original equipped weapons (default).
-#                   1 = Clear/hide all virtual weapons (ideal for models with built-in weapons).
-#                   2 = Copy the target creature's equipped weapons from creature_equip_template
-#                       (requires TargetModel formatted as eEntryID).
-#                   3 = Equip explicit custom ItemIDs (provide MainHandID [OffHandID] [RangedID]).
+#                   1 = Hide all weapons (best for models that already have built-in weapons).
+#                   2 = Copy the target NPC's DB weapons from creature_equip_template (requires `eEntryID`).
+#                   3 = Force custom weapons by ItemID (add: MainHandID [OffHandID] [RangedID]).
 #
 # Examples:
-# - Turn Illidan (22917) into Mannoroth's model (e11997), scale 1.2, hide Warglaives:
+# - Turn Illidan (22917) into Mannoroth via NPC Entry (e11997), scale 1.2, hide Warglaives:
 #   "22917 e11997 1.2 1"
-# - Turn Mannoroth (11997) into Illidan (e22917) and copy Illidan's DB equipment:
-#   "11997 e22917 1.0 2"
-# - Turn Mannoroth (11997) into Illidan (e22917) and explicitly force Warglaives of Azzinoth (32837 / 32838):
-#   "11997 e22917 1.0 3 32837 32838 0"
+# - Turn Mannoroth (11997) into Illidan via DisplayID (21135) and force Warglaives (32837 / 32838):
+#   "11997 21135 1.0 3 32837 32838 0"
+# - Turn Mannoroth (11997) into Illidan via NPC Entry (e22917), copy default scale (0.0) & DB weapons (2):
+#   "11997 e22917 0.0 2"
+# - Keep Illidan's (22917) native model (0), resize to 1.5, and hide his weapons (1):
+#   "22917 0 1.5 1"
 EpicBosses.Appearance.Enable = 1
 EpicBosses.Appearance = ""
 
