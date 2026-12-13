@@ -106,20 +106,20 @@ Permanently overrides a creature's model **even out of combat** (unlike `Transmo
 
 | Parameter | Description | Values / Examples |
 | :--- | :--- | :--- |
-| **CreatureID** | Creature Entry ID to transform | e.g., `22917` (Illidan) or `11997` (Mannoroth) |
+| **CreatureID** | Creature Entry ID to transform | e.g., `11520` (Taragaman the Hungerer) or `11997` (Mannoroth) |
 | **TargetModel** | New model source | Direct `DisplayID` (e.g., `21135`), Creature Entry prefixed with `e` (e.g., `e11997` to copy model & scale), or `0` to keep the native model and only change scale/weapons |
 | **Scale** | Optional scale override | `0.0` = keep native/target scale, or custom float (e.g., `1.2`) |
 | **WeaponMode** | Optional visual weapon override | `0` = Keep original weapons, `1` = Hide/clear all weapons, `2` = Copy weapons from `eEntryID` (`creature_equip_template`), `3` = Equip custom ItemIDs (`MainHandID [OffHandID] [RangedID]`) |
 
 - **Examples:**
-  - Turn Illidan (`22917`) into Mannoroth's model (`e11997`), scale `1.2`, and hide the Warglaives: `"22917 e11997 1.2 1"`
-  - Turn Mannoroth (`11997`) into Illidan (`e22917`) and force the Warglaives of Azzinoth (`32837` / `32838`): `"11997 e22917 1.0 3 32837 32838 0"`
+  - Turn Taragaman the Hungerer (`11520`) into Mannoroth's model (`e11997`), scale `1.2`, and hide the Sword: `"11520 e11997 1.2 1"`
+  - Turn Mannoroth (`11997`) into Taragaman the Hungerer (`e11520`) and force the Warglaives of Azzinoth (`32837` / `32838`): `"11997 e11520 1.0 3 32837 32838 0"`
 
 ### 11. Creature Rename & Optional Title (`EpicBosses.Rename`)
 Renames any creature purely in server RAM and pushes `SMSG_CREATURE_QUERY_RESPONSE` packets to players so nameplates, target frames, tooltips, combat logs, and yells display the custom name and optional `<Title>`.
 - **Format:** `"CreatureID|NewName, ..."` or `"CreatureID|NewName|NewTitle, ..."`
   - Omit the second `|` to keep the creature's native subname/title.
-  - End with a trailing `|` (e.g., `"22917|Mannoroth the Destructor|"`) to clear the native title.
+  - End with a trailing `|` (e.g., `"11520|Mannoroth the Destructor|"`) to clear the native title.
 
 ### 12. Creature Classification / Type Override (`EpicBosses.CreatureType`)
 Overrides a creature's classification (`CreatureTemplate::type`) purely in server RAM and syncs client tooltips via `SMSG_CREATURE_QUERY_RESPONSE`. Server-side combat mechanics that check creature type (*Exorcism*, *Holy Wrath*, *Shackle Undead*, *Scare Beast*, *Turn Evil*, Hunter tracking, etc.) work automatically with the new type.
@@ -135,7 +135,7 @@ Replaces listed creatures' native C++ or SmartAI scripts in memory with a clean 
 
 ## ⚙️ Configuration Example
 
-Below is an example combining **Ragefire Chasm** boss enhancements, **Vanilla Boss Immunities**, and an **RP Boss Overhaul** (re-imagining Entry `22917` as *Mannoroth the Destructor* with custom spells and blocked native AI):
+Below is an example combining **Ragefire Chasm** boss enhancements, **Vanilla Boss Immunities**, and an **RP Boss Overhaul** (re-imagining Entry `11520` as *Mannoroth the Destructor* with custom spells and blocked native AI):
 
 ```ini
 [worldserver]
@@ -196,19 +196,19 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 
 # 10. Constant Appearance & Weapons (CreatureID TargetModel [Scale] [WeaponMode] [MainHand OffHand Ranged])
 EpicBosses.Appearance.Enable = 1
-EpicBosses.Appearance = "22917 e11997 1.2 1"
+EpicBosses.Appearance = "11520 e18075  1.2 1"
 
 # 11. Creature Rename & Optional Title (CreatureID|NewName[|NewTitle])
 EpicBosses.Rename.Enable = 1
-EpicBosses.Rename = "22917|Mannoroth|The Destructor"
+EpicBosses.Rename = "11520|Mannoroth|The Destructor"
 
 # 12. Creature Classification / Type Override (CreatureID TypeID [1-13])
 EpicBosses.CreatureType.Enable = 1
-EpicBosses.CreatureType = "22917 3"
+EpicBosses.CreatureType = "11520 3"
 
 # 13. Block Native Creature AI (CreatureID1, CreatureID2, ...)
 EpicBosses.BlockNativeAI.Enable = 1
-EpicBosses.BlockNativeAI = "22917"
+EpicBosses.BlockNativeAI = "11520"
 ```
 
 ---
