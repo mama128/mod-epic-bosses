@@ -196,7 +196,7 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 
 # 10. Constant Appearance & Weapons (CreatureID TargetModel [Scale] [WeaponMode] [MainHand OffHand Ranged])
 EpicBosses.Appearance.Enable = 1
-EpicBosses.Appearance = "11520 e18075  1.2 1"
+EpicBosses.Appearance = "11520 e17880  1.2 1"
 
 # 11. Creature Rename & Optional Title (CreatureID|NewName[|NewTitle])
 EpicBosses.Rename.Enable = 1
