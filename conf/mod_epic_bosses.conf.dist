@@ -286,7 +286,7 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 #                   - DisplayID (number only, e.g., 21135):
 #                       Applies a 3D model directly (same ID used with the GM command `.morph`).
 #                       Best for picking a specific skin/variant or models with no NPC entry.
-#                   - eEntryID ('e' + Creature Entry ID, e.g., e22917):
+#                   - eEntryID ('e' + Creature Entry ID, e.g., e11520):
 #                       Copies the model from another existing NPC in creature_template
 #                       (also copies its default scale if Scale = 0.0, and enables WeaponMode = 2).
 #                   - 0:
@@ -301,14 +301,14 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 #                   3 = Force custom weapons by ItemID (add: MainHandID [OffHandID] [RangedID]).
 #
 # Examples:
-# - Turn Illidan (22917) into Mannoroth via NPC Entry (e11997), scale 1.2, hide Warglaives:
-#   "22917 e11997 1.2 1"
-# - Turn Mannoroth (11997) into Illidan via DisplayID (21135) and force Warglaives (32837 / 32838):
+# - Turn Taragaman the Hungerer  (11520) into Mannoroth via NPC Entry (e11997), scale 1.2, hide Sword:
+#   "11520 e11997 1.2 1"
+# - Turn Mannoroth (11997) into Taragaman the Hungerer  via DisplayID (11520) and force Warglaives of Azzinoth (32837 / 32838):
 #   "11997 21135 1.0 3 32837 32838 0"
-# - Turn Mannoroth (11997) into Illidan via NPC Entry (e22917), copy default scale (0.0) & DB weapons (2):
-#   "11997 e22917 0.0 2"
-# - Keep Illidan's (22917) native model (0), resize to 1.5, and hide his weapons (1):
-#   "22917 0 1.5 1"
+# - Turn Mannoroth (11997) into Taragaman the Hungerer  via NPC Entry (e11520), copy default scale (0.0) & DB weapons (2):
+#   "11997 e11520 0.0 2"
+# - Keep Taragaman the Hungerer 's (11520) native model (0), resize to 1.5, and hide his weapons (1):
+#   "11520 0 1.5 1"
 EpicBosses.Appearance.Enable = 1
 EpicBosses.Appearance = ""
 
@@ -320,10 +320,10 @@ EpicBosses.Appearance = ""
 #
 # Format: "CreatureID|NewName, ..." OR "CreatureID|NewName|NewTitle, ..."
 #   - Omit the second '|' to keep the creature's native SubName/Title.
-#   - Include a trailing '|' (e.g. "22917|Mannoroth The Real|") to clear the native Title.
+#   - Include a trailing '|' (e.g. "11520|Mannoroth The Real|") to clear the native Title.
 #
 # Example:
-# EpicBosses.Rename = "22917|Mannoroth  The Real|The Destructor"
+# EpicBosses.Rename = "11520|Mannoroth|The Destructor"
 EpicBosses.Rename.Enable = 1
 EpicBosses.Rename = ""
 
@@ -341,8 +341,8 @@ EpicBosses.Rename = ""
 #   9 = Mechanical    10 = Not specified 11 = Totem       12 = Non-combat Pet
 #  13 = Gas Cloud
 #
-# Example (Set Entry 22917 to Demon [3] or Undead [6]):
-# EpicBosses.CreatureType = "22917 3"
+# Example (Set Entry 11520 to Demon [3] or Undead [6]):
+# EpicBosses.CreatureType = "11520 3"
 EpicBosses.CreatureType.Enable = 1
 EpicBosses.CreatureType = ""
 
@@ -358,6 +358,6 @@ EpicBosses.CreatureType = ""
 #
 # Format: "CreatureID1, CreatureID2, ..."
 # Example:
-# EpicBosses.BlockNativeAI = "22917"
+# EpicBosses.BlockNativeAI = "11520"
 EpicBosses.BlockNativeAI.Enable = 1
 EpicBosses.BlockNativeAI = ""
