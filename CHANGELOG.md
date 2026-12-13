@@ -1,0 +1,34 @@
+# Changelog — mod-epic-bosses
+
+All notable changes to **`mod-epic-bosses`** are documented in this file.
+
+---
+
+## [v1.1.0] — RP Encounter Overhaul & Non-Intrusive Spell Cycle
+
+### Added
+- **Constant Appearance & Weapon Override (`EpicBosses.Appearance`):** Permanently replace any creature's model (even out of combat) using a direct `DisplayID` or another creature's `eEntryID`, automatically adopting the target model's animations and sound sets. Supports optional scale overrides and 4 visual weapon modes (`0` = keep original, `1` = hide/clear weapons, `2` = copy from `creature_equip_template`, `3` = explicit custom ItemIDs for Main-Hand, Off-Hand, and Ranged). Fully compatible with in-combat HP Transmog phases.
+- **Creature Rename & Optional Title (`EpicBosses.Rename`):** Rename any creature in server RAM and push `SMSG_CREATURE_QUERY_RESPONSE` updates to players (nameplates, target frames, tooltips, combat logs, and yells), with support for custom `<Titles>` or clearing native titles.
+- **Creature Classification / Type Override (`EpicBosses.CreatureType`):** Override `CreatureTemplate::type` (Beast, Dragonkin, Demon, Elemental, Giant, Undead, Humanoid, Mechanical, etc. — IDs `1`–`13`) in server memory and sync client tooltips. Native server mechanics (*Exorcism*, *Holy Wrath*, *Shackle Undead*, *Scare Beast*, *Turn Evil*, Hunter tracking) automatically respect the overridden type.
+- **Block Native Creature AI (`EpicBosses.BlockNativeAI`):** Swap listed creatures' native C++ or SmartAI scripts in memory with a clean melee-only AI (retaining aggro, chasing, melee attacks, and evade reset), suppressing native spells, phases, yells, and scripted sounds so only configured `EpicBosses` abilities and effects run.
+
+### Changed & Improved
+- **Non-Intrusive Post-Cast Spell Cycle (`EpicBosses.Spells`):**
+  - Custom spells no longer interrupt or overlap ongoing casts/channels and wait while the creature is stunned, confused, or fleeing.
+  - Verifies `SpellCastResult` (`SPELL_CAST_OK`) before starting the next cooldown or playing synchronized emotes.
+  - Ready spells blocked by GCD, range, LoS, or silence remain queued and retry every second until cast successfully, then start the next `IntervalMs` countdown from the actual cast time (at most one custom spell per 1-second tick).
+- **Live Sync & Reversibility:** Disabling the module, toggling off any RP feature, or removing a creature's `EntryID` and running `.reload config` cleanly restores the native model, scale, weapons, name/title, `CreatureTemplate::type`, client query cache, and native AI (once out of combat).
+
+### Upgrading from v1.0.0
+- Backwards-compatible with `v1.0.0` configs: pull the latest changes, re-run CMake, and recompile.
+- Optionally copy sections `10. Appearance`, `11. Rename`, `12. CreatureType`, and `13. BlockNativeAI` from `conf/mod_epic_bosses.conf.dist` into your active `mod_epic_bosses.conf` and run `.reload config`.
+
+---
+
+## [v1.0.0] — Initial Release
+
+### Added
+- **In-Memory, Config-Driven Architecture:** Enhances boss encounters purely in RAM via `mod_epic_bosses.conf` with hot-reload support (`.reload config`) and no permanent SQL or DBC edits.
+- **Atmospheric & Visual Encounter Effects:** Configurable spawn auras, aggro sounds, localized weather effects, camera shakes, and custom yells.
+- **Combat Phases & Mechanics:** HP-threshold model transmogrifications, custom timed combat spells, and configurable threat resets.
+- **Standardized Boss Immunities:** Applies consistent TBC/WotLK-style crowd-control immunities to Vanilla bosses.
