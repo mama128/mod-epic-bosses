@@ -5,6 +5,7 @@
 
 #include "EpicBosses.hpp"
 #include "ScriptedCreature.h"
+#include "Log.h"
 #include "Opcodes.h"
 #include "Map.h"
 #include "GridNotifiers.h"
@@ -19,6 +20,7 @@
 #include "SharedDefines.h"
 #include "DBCStores.h"
 #include <sstream>
+#include <list>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,7 +54,7 @@ namespace
     };
 
     // Clean melee-only AI used when BlockNativeAI is active:
-    // blocks all native spells, phases, yells, and scripted sounds while preserving standard aggro, chasing, melee, and evade.
+    // blocks native spells, phases, yells, and scripted sounds while preserving standard aggro, chasing, melee, and evade.
     class EpicBossBlankAI : public ScriptedAI
     {
     public:
@@ -161,7 +163,7 @@ namespace EpicBossConfig
     bool SpellsEnable = true;
     bool AggroResetEnable = true;
 
-    // RP / Encounter Overhaul Systems (100% RAM-Only, Fully Reversible)
+    // RP / Encounter Overhaul Systems (RAM-Only, Reversible)
     bool AppearanceEnable = true;
     bool RenameEnable = true;
     bool CreatureTypeEnable = true;
@@ -231,6 +233,19 @@ namespace EpicBossConfig
         uint64 LastSyncedRevision = 0;
     };
 
+    struct NativeTemplateBackupData
+    {
+        uint32 Type = 0;
+        std::string Name;
+        std::string SubName;
+    };
+
+    struct NativeLocaleBackupData
+    {
+        std::vector<std::string> Name;
+        std::vector<std::string> Title;
+    };
+
     std::shared_mutex ImmunityCacheMutex;
     std::unordered_map<uint64, BossImmunityState> ImmunityCache;
     std::unordered_set<uint64> ActiveEventCreatures;
@@ -240,13 +255,15 @@ namespace EpicBossConfig
     std::unordered_map<uint64, CreatureRPState> RPStateCache;
     std::unordered_set<uint64> ActiveSyncCreatures;
 
-    // Protected strictly by NativeTypeMutex (leaf lock, never nested)
-    std::mutex NativeTypeMutex;
-    std::unordered_map<uint32, uint32> NativeCreatureTypeBackup;
+    // Protected strictly by NativeTemplateMutex (leaf lock, never nested)
+    std::mutex NativeTemplateMutex;
+    std::unordered_map<uint32, NativeTemplateBackupData> NativeTemplateBackup;
+    std::unordered_map<uint32, NativeLocaleBackupData> NativeLocaleBackup;
 
     // Protected strictly by QuerySyncMutex (leaf lock, never nested; SendPacket always outside lock)
     std::mutex QuerySyncMutex;
     std::unordered_set<uint32> QueryModifiedEntries;
+    std::unordered_set<uint32> AllTouchedEntries;
     std::unordered_map<uint64, std::unordered_map<uint32, uint64>> PlayerSentQueryRevision;
 }
 
@@ -405,48 +422,112 @@ static void ResolveEntryQueryOverrides(
     }
 }
 
-// Applies or restores CreatureTemplate::type purely in server RAM (never modifies database)
-static void ApplyOrRevertRAMCreatureTypes()
+// Applies or restores CreatureTemplate (Name, SubName, type) and CreatureLocale purely in server RAM.
+// Ensures CMSG_CREATURE_QUERY (including non-English client locales like frFR) always returns the live RAM values.
+static void ApplyOrRevertRAMCreatureTemplateOverrides()
 {
     if (!EpicBossConfig::WorldStarted.load(std::memory_order_acquire))
         return;
 
-    bool active = false;
+    bool activeTypes = false;
+    bool activeRenames = false;
     std::map<uint32, uint32> configuredTypes;
+    std::map<uint32, RenameData> configuredRenames;
     std::set<uint32> activeQueryEntries;
+    std::set<uint32> touchedEntries;
+
     {
         std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-        active = EpicBossConfig::Enable && EpicBossConfig::CreatureTypeEnable;
-        if (active)
-            configuredTypes = EpicBossConfig::CreatureTypes;
-
         if (EpicBossConfig::Enable)
         {
-            if (EpicBossConfig::RenameEnable)
-            {
-                for (auto const& kv : EpicBossConfig::Renames)
-                    activeQueryEntries.insert(kv.first);
-            }
             if (EpicBossConfig::CreatureTypeEnable)
             {
-                for (auto const& kv : EpicBossConfig::CreatureTypes)
+                activeTypes = true;
+                configuredTypes = EpicBossConfig::CreatureTypes;
+                for (auto const& kv : configuredTypes)
+                {
                     activeQueryEntries.insert(kv.first);
+                    touchedEntries.insert(kv.first);
+                }
             }
+
+            if (EpicBossConfig::RenameEnable)
+            {
+                activeRenames = true;
+                configuredRenames = EpicBossConfig::Renames;
+                for (auto const& kv : configuredRenames)
+                {
+                    activeQueryEntries.insert(kv.first);
+                    touchedEntries.insert(kv.first);
+                }
+            }
+
+            for (auto const& kv : EpicBossConfig::Appearances)
+                touchedEntries.insert(kv.first);
+            for (uint32 entry : EpicBossConfig::BlockNativeAICreatures)
+                touchedEntries.insert(entry);
+            for (auto const& kv : EpicBossConfig::Auras)
+                touchedEntries.insert(kv.first);
+            for (auto const& kv : EpicBossConfig::Transmogs)
+                touchedEntries.insert(kv.first);
+            for (auto const& kv : EpicBossConfig::Spells)
+                touchedEntries.insert(kv.first);
+            for (auto const& kv : EpicBossConfig::AggroResets)
+                touchedEntries.insert(kv.first);
         }
     }
 
     {
-        std::lock_guard<std::mutex> typeLock(EpicBossConfig::NativeTypeMutex);
+        std::lock_guard<std::mutex> tplLock(EpicBossConfig::NativeTemplateMutex);
 
-        // 1. Restore all previously modified CreatureTemplate entries back to their original DB type in RAM
-        for (auto const& kv : EpicBossConfig::NativeCreatureTypeBackup)
+        // 1. Restore all previously modified CreatureTemplate entries back to their native DB values in RAM
+        for (auto const& kv : EpicBossConfig::NativeTemplateBackup)
         {
             if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(kv.first))
-                const_cast<CreatureTemplate*>(cInfo)->type = kv.second;
+            {
+                CreatureTemplate* mutableInfo = const_cast<CreatureTemplate*>(cInfo);
+                mutableInfo->type = kv.second.Type;
+                mutableInfo->Name = kv.second.Name;
+                mutableInfo->SubName = kv.second.SubName;
+            }
         }
 
-        // 2. Apply active configured overrides in RAM (including DifficultyEntry variants)
-        if (active)
+        // 2. Restore all previously modified CreatureLocale entries back to their native DB values in RAM
+        for (auto const& kv : EpicBossConfig::NativeLocaleBackup)
+        {
+            if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(kv.first))
+            {
+                CreatureLocale* mutableLocale = const_cast<CreatureLocale*>(cl);
+                mutableLocale->Name = kv.second.Name;
+                mutableLocale->Title = kv.second.Title;
+            }
+        }
+
+        auto ensureTemplateBackedUp = [](uint32 entry, CreatureTemplate const* cInfo)
+        {
+            if (EpicBossConfig::NativeTemplateBackup.find(entry) == EpicBossConfig::NativeTemplateBackup.end())
+            {
+                EpicBossConfig::NativeTemplateBackupData backup;
+                backup.Type = cInfo->type;
+                backup.Name = cInfo->Name;
+                backup.SubName = cInfo->SubName;
+                EpicBossConfig::NativeTemplateBackup[entry] = std::move(backup);
+            }
+        };
+
+        auto ensureLocaleBackedUp = [](uint32 entry, CreatureLocale const* cl)
+        {
+            if (EpicBossConfig::NativeLocaleBackup.find(entry) == EpicBossConfig::NativeLocaleBackup.end())
+            {
+                EpicBossConfig::NativeLocaleBackupData backup;
+                backup.Name = cl->Name;
+                backup.Title = cl->Title;
+                EpicBossConfig::NativeLocaleBackup[entry] = std::move(backup);
+            }
+        };
+
+        // 3. Apply active CreatureType overrides in RAM (including DifficultyEntry variants)
+        if (activeTypes)
         {
             auto applyTypeToEntry = [&](uint32 entry, uint32 newType)
             {
@@ -455,9 +536,7 @@ static void ApplyOrRevertRAMCreatureTypes()
 
                 if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(entry))
                 {
-                    if (EpicBossConfig::NativeCreatureTypeBackup.find(entry) == EpicBossConfig::NativeCreatureTypeBackup.end())
-                        EpicBossConfig::NativeCreatureTypeBackup[entry] = cInfo->type;
-
+                    ensureTemplateBackedUp(entry, cInfo);
                     const_cast<CreatureTemplate*>(cInfo)->type = newType;
                 }
             };
@@ -473,7 +552,80 @@ static void ApplyOrRevertRAMCreatureTypes()
                     for (uint32 diffEntry : masterInfo->DifficultyEntry)
                     {
                         if (diffEntry != 0 && configuredTypes.find(diffEntry) == configuredTypes.end())
+                        {
                             applyTypeToEntry(diffEntry, newType);
+                            activeQueryEntries.insert(diffEntry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Apply active Rename & SubName overrides in RAM (CreatureTemplate + CreatureLocale)
+        if (activeRenames)
+        {
+            auto applyRenameToEntry = [&](uint32 entry, RenameData const& ren)
+            {
+                if (entry == 0)
+                    return;
+
+                if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(entry))
+                {
+                    ensureTemplateBackedUp(entry, cInfo);
+                    CreatureTemplate* mutableInfo = const_cast<CreatureTemplate*>(cInfo);
+                    if (!ren.Name.empty())
+                        mutableInfo->Name = ren.Name;
+                    if (ren.HasCustomSubName)
+                        mutableInfo->SubName = ren.SubName;
+                }
+
+                if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+                {
+                    ensureLocaleBackedUp(entry, cl);
+                    CreatureLocale* mutableLocale = const_cast<CreatureLocale*>(cl);
+
+                    if (!ren.Name.empty())
+                    {
+                        for (std::string& locName : mutableLocale->Name)
+                        {
+                            if (!locName.empty())
+                                locName = ren.Name;
+                        }
+                    }
+
+                    if (ren.HasCustomSubName)
+                    {
+                        if (ren.SubName.empty())
+                        {
+                            for (std::string& locTitle : mutableLocale->Title)
+                                locTitle.clear();
+                        }
+                        else
+                        {
+                            for (std::string& locTitle : mutableLocale->Title)
+                            {
+                                if (!locTitle.empty())
+                                    locTitle = ren.SubName;
+                            }
+                        }
+                    }
+                }
+            };
+
+            for (auto const& kv : configuredRenames)
+            {
+                uint32 masterEntry = kv.first;
+                applyRenameToEntry(masterEntry, kv.second);
+
+                if (CreatureTemplate const* masterInfo = sObjectMgr->GetCreatureTemplate(masterEntry))
+                {
+                    for (uint32 diffEntry : masterInfo->DifficultyEntry)
+                    {
+                        if (diffEntry != 0 && configuredRenames.find(diffEntry) == configuredRenames.end())
+                        {
+                            applyRenameToEntry(diffEntry, kv.second);
+                            activeQueryEntries.insert(diffEntry);
+                        }
                     }
                 }
             }
@@ -484,6 +636,8 @@ static void ApplyOrRevertRAMCreatureTypes()
         std::lock_guard<std::mutex> qLock(EpicBossConfig::QuerySyncMutex);
         for (uint32 entry : activeQueryEntries)
             EpicBossConfig::QueryModifiedEntries.insert(entry);
+        for (uint32 entry : touchedEntries)
+            EpicBossConfig::AllTouchedEntries.insert(entry);
         EpicBossConfig::PlayerSentQueryRevision.clear();
     }
 }
@@ -542,16 +696,6 @@ static void SendCreatureQueryOverrideToPlayer(Player* player, uint32 entry, uint
     if (!shouldSend)
         return;
 
-    // If not overridden, ensure native CreatureType is sent (in case backup exists)
-    uint32 finalType = ci->type;
-    if (!hasType)
-    {
-        std::lock_guard<std::mutex> typeLock(EpicBossConfig::NativeTypeMutex);
-        auto itBackup = EpicBossConfig::NativeCreatureTypeBackup.find(entry);
-        if (itBackup != EpicBossConfig::NativeCreatureTypeBackup.end())
-            finalType = itBackup->second;
-    }
-
     WorldPacket data = BuildCustomCreatureQueryPacket(
         ci,
         entry,
@@ -559,7 +703,7 @@ static void SendCreatureQueryOverrideToPlayer(Player* player, uint32 entry, uint
         hasName,
         customSubName,
         hasSubName,
-        hasType ? customType : finalType,
+        hasType ? customType : ci->type,
         true,
         session->GetSessionDbLocaleIndex());
     session->SendPacket(&data);
@@ -708,6 +852,15 @@ static void ApplyOrRevertCreatureRPState(Creature* creature, bool allowAISwapNow
         state.OriginalDisplayId = creature->GetDisplayId();
         state.OriginalScale = creature->GetFloatValue(OBJECT_FIELD_SCALE_X);
         state.OriginalName = creature->GetName();
+
+        // If RAM template name was already overridden at startup, retrieve the true DB original name from backup
+        {
+            std::lock_guard<std::mutex> tplLock(EpicBossConfig::NativeTemplateMutex);
+            auto itBackup = EpicBossConfig::NativeTemplateBackup.find(masterEntry);
+            if (itBackup != EpicBossConfig::NativeTemplateBackup.end() && !itBackup->second.Name.empty())
+                state.OriginalName = itBackup->second.Name;
+        }
+
         for (uint32 i = 0; i < 3; ++i)
             state.OriginalVirtualItems[i] = creature->GetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i);
     }
@@ -790,7 +943,6 @@ static void ApplyOrRevertCreatureRPState(Creature* creature, bool allowAISwapNow
 
             if (appData.WeaponMode == 2 && appData.IsCreatureEntry && appData.TargetID > 0)
             {
-                // Copy visual weapons from the target creature's creature_equip_template (RAM lookup only)
                 int8 equipId = 1;
                 EquipmentInfo const* einfo = sObjectMgr->GetEquipmentInfo(appData.TargetID, equipId);
                 if (!einfo)
@@ -810,7 +962,6 @@ static void ApplyOrRevertCreatureRPState(Creature* creature, bool allowAISwapNow
                 for (uint32 i = 0; i < 3; ++i)
                     targetItems[i] = appData.CustomWeapons[i];
             }
-            // WeaponMode == 1 leaves targetItems as { 0, 0, 0 } (hides all virtual weapons)
 
             for (uint32 i = 0; i < 3; ++i)
             {
@@ -930,7 +1081,6 @@ static void ApplyOrRevertCreatureRPState(Creature* creature, bool allowAISwapNow
             performAISwap();
             if (shouldBlockAI != state.NativeAIBlocked)
             {
-                // Refresh local flag from cache in case swap succeeded synchronously
                 std::shared_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
                 auto it = EpicBossConfig::RPStateCache.find(guid);
                 if (it != EpicBossConfig::RPStateCache.end())
@@ -1472,7 +1622,6 @@ public:
             return true;
         }
 
-        // Step 1: Advance all spell cooldowns by 1s (clamped at 0 so ready spells stay ready until cast succeeds)
         for (size_t i = 0; i < spellList.size(); ++i)
         {
             if (_states[i].CooldownRemainingMs > 1000)
@@ -1481,14 +1630,12 @@ public:
                 _states[i].CooldownRemainingMs = 0;
         }
 
-        // Step 2: Never interrupt or overlap an ongoing cast/channel or fire while stunned/confused/fleeing
         bool creatureBusy = _creature->HasUnitState(UNIT_STATE_CASTING) ||
                             _creature->IsNonMeleeSpellCast(false) ||
                             _creature->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING);
 
         if (!creatureBusy)
         {
-            // Step 3: Attempt ready spells (at most one successful cast per 1s tick to avoid GCD/cast collisions)
             for (size_t i = 0; i < spellList.size(); ++i)
             {
                 const SpellData& spell = spellList[i];
@@ -1523,7 +1670,6 @@ public:
                         target = _creature->GetVictim();
                 }
 
-                // Safety check: prevent casting an offensive/negative spell on self
                 if (target == _creature && !spellInfo->IsPositive())
                     target = _creature->GetVictim();
 
@@ -1532,8 +1678,6 @@ public:
 
                 SpellCastResult castResult = _creature->CastSpell(target, spell.SpellID, spell.Triggered);
 
-                // Only start the next cooldown cycle and play the emote if the cast actually succeeded.
-                // If blocked by GCD, range, LoS, silence, etc., CooldownRemainingMs remains 0 and retries next second.
                 if (castResult == SPELL_CAST_OK)
                 {
                     if (spell.EmoteID > 0)
@@ -1742,10 +1886,67 @@ static void AttachConfiguredCombatEvents(Creature* creature)
 }
 
 //--------------------------------------------------------------------------------------------------
+// Recursive Player Event: Thread-Safe Live .reload config Sync for Nearby Spawned Creatures
+//--------------------------------------------------------------------------------------------------
+class EpicBossPlayerConfigSyncEvent : public BasicEvent
+{
+public:
+    EpicBossPlayerConfigSyncEvent(Player* player, uint64 lastRevision)
+        : _player(player), _lastRevision(lastRevision) { }
+
+    bool Execute(uint64 /*e_time*/, uint32 /*p_time*/) override
+    {
+        if (!_player || !_player->IsInWorld())
+            return true;
+
+        uint64 currentRev = EpicBossConfig::ConfigRevision.load(std::memory_order_acquire);
+        if (_lastRevision != currentRev)
+        {
+            _lastRevision = currentRev;
+
+            // 1. Push updated/reverted creature query packets (Name, SubName, Type) to this player
+            SyncAllActiveQueriesToPlayer(_player);
+
+            // 2. Refresh already-spawned configured/reverted creatures within 150 yds on this player's map thread
+            std::vector<uint32> entries;
+            {
+                std::lock_guard<std::mutex> lock(EpicBossConfig::QuerySyncMutex);
+                entries.assign(EpicBossConfig::AllTouchedEntries.begin(), EpicBossConfig::AllTouchedEntries.end());
+            }
+
+            for (uint32 entry : entries)
+            {
+                std::list<Creature*> creatures;
+                _player->GetCreatureListWithEntryInGrid(creatures, entry, 150.0f);
+                for (Creature* creature : creatures)
+                {
+                    if (!creature || !creature->IsInWorld())
+                        continue;
+
+                    ApplyOrUpdateVanillaBossImmunities(creature);
+                    ApplyOrRevertCreatureRPState(creature, true);
+                    AttachConfiguredCombatEvents(creature);
+                }
+            }
+        }
+
+        _player->m_Events.AddEvent(new EpicBossPlayerConfigSyncEvent(_player, _lastRevision), _player->m_Events.CalculateTime(1000));
+        return true;
+    }
+
+private:
+    Player* _player;
+    uint64 _lastRevision;
+};
+
+//--------------------------------------------------------------------------------------------------
 // WorldScript: Configuration Loader & Startup Hook
 //--------------------------------------------------------------------------------------------------
 void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
 {
+    size_t appCount = 0, renCount = 0, typeCount = 0, blockAICount = 0;
+    bool modEnabled = false;
+
     {
         std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
 
@@ -2086,18 +2287,27 @@ void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
         // 13. Parse Native AI Block List (Blocks native spells, abilities, yells, and scripted texts)
         EpicBossConfig::BlockNativeAICreatures = ParseUInt32Set(
             sConfigMgr->GetOption<std::string>("EpicBosses.BlockNativeAI", ""));
+
+        modEnabled   = EpicBossConfig::Enable;
+        appCount     = EpicBossConfig::Appearances.size();
+        renCount     = EpicBossConfig::Renames.size();
+        typeCount    = EpicBossConfig::CreatureTypes.size();
+        blockAICount = EpicBossConfig::BlockNativeAICreatures.size();
     }
+
+    if (reload)
+        ApplyOrRevertRAMCreatureTemplateOverrides();
 
     EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
 
-    if (reload)
-        ApplyOrRevertRAMCreatureTypes();
+    LOG_INFO("module", "[EpicBosses] Config loaded (reload={}): Enable={}, Appearances={}, Renames={}, CreatureTypes={}, BlockNativeAI={}",
+        reload, modEnabled, appCount, renCount, typeCount, blockAICount);
 }
 
 void Epic_Bosses_WorldScript::OnStartup()
 {
     EpicBossConfig::WorldStarted.store(true, std::memory_order_release);
-    ApplyOrRevertRAMCreatureTypes();
+    ApplyOrRevertRAMCreatureTemplateOverrides();
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -2161,7 +2371,6 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
     if (!creature)
         return;
 
-    // Re-verify immunities & RP state on combat pull (ensures live .reload config changes take effect)
     ApplyOrUpdateVanillaBossImmunities(creature);
     ApplyOrRevertCreatureRPState(creature, false);
     AttachConfiguredCombatEvents(creature);
@@ -2263,7 +2472,7 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
 }
 
 //--------------------------------------------------------------------------------------------------
-// PlayerScript: Client Query Cache Synchronization for Rename & CreatureType
+// PlayerScript: Client Query Cache & Live .reload config Synchronization
 //--------------------------------------------------------------------------------------------------
 void Epic_Bosses_PlayerScript::OnPlayerLogin(Player* player)
 {
@@ -2275,13 +2484,8 @@ void Epic_Bosses_PlayerScript::OnPlayerLogin(Player* player)
         EpicBossConfig::PlayerSentQueryRevision.erase(player->GetGUID().GetRawValue());
     }
 
-    player->m_Events.AddEvent(new EpicBossCallbackEvent(
-        [player]()
-        {
-            if (player && player->IsInWorld())
-                SyncAllActiveQueriesToPlayer(player);
-        }
-    ), player->m_Events.CalculateTime(1200));
+    // Passing 0 triggers an initial sync 1s after login, then automatically reacts to every .reload config
+    player->m_Events.AddEvent(new EpicBossPlayerConfigSyncEvent(player, 0), player->m_Events.CalculateTime(1000));
 }
 
 void Epic_Bosses_PlayerScript::OnPlayerMapChanged(Player* player)
