@@ -253,7 +253,7 @@ You can disable the entire module, toggle individual systems, or adjust RP overr
 1. Clone or copy the `mod-epic-bosses` directory into your AzerothCore `modules/` folder:
    ```bash
    cd /path/to/azerothcore-wotlk/modules
-   git clone [https://github.com/mama128/mod-epic-bosses.git](https://github.com/mama128/mod-epic-bosses.git) mod-epic-bosses
+   git clone https://github.com/mama128/mod-epic-bosses.git mod-epic-bosses
    ```
 2. Re-run CMake and compile your AzerothCore solution.
 3. Copy `conf/mod_epic_bosses.conf.dist` into your server's `configs/modules/` folder and rename it to `mod_epic_bosses.conf`.
