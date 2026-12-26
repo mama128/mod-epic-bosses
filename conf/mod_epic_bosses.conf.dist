@@ -106,11 +106,12 @@ EpicBosses.AggroReset.Enable = 0
 EpicBosses.AggroReset = ""
 
 # ==============================================================================
-# 9. VANILLA BOSS IMMUNITIES (TBC / WOTLK STANDARDIZATION)
+# 9. VANILLA BOSS IMMUNITIES & ELEMENTAL STANDARDIZATION (VANILLA / TBC)
 # ==============================================================================
-# Master switch for the Vanilla boss immunity system.
+# Master switch for the boss immunity & elemental immunity removal system.
 # Upgrades Vanilla bosses (Expansion 0 Dungeon Bosses, Raid Bosses, World Bosses,
-# Rare Elites, and ForceBossCreatures) to match TBC / WotLK boss immunity standards.
+# Rare Elites, and ForceBossCreatures) to match TBC / WotLK boss immunity standards,
+# and optionally removes innate elemental school immunities on Vanilla & TBC creatures.
 EpicBosses.Immunities.Enable = 1
 
 # 1. Stun Immunity (Hammer of Justice, Cheap Shot, Kidney Shot, Deep Freeze, etc.)
@@ -141,10 +142,26 @@ EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 1
 #    Set to 0 to only neutralize natural elemental immunities on Vanilla bosses.
 EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.AffectNonBosses = 1
 
-#    Bitmask of spell schools to strip natural immunities from:
+#    Bitmask of spell schools to strip natural immunities from on Vanilla creatures:
 #      1 = Physical, 2 = Holy, 4 = Fire, 8 = Nature, 16 = Frost, 32 = Shadow, 64 = Arcane
 #    Default: 126 (2+4+8+16+32+64 = all magic/elemental schools; keeps Physical immunity untouched).
 EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.SchoolMask = 126
+
+# 7. Neutralize Natural TBC Elemental School Immunities
+#    Removes innate elemental spell school immunities on TBC (Expansion 1) creatures
+#    (e.g., Outland Elementals, Karazhan / SSC / Tempest Keep / Black Temple Fire,
+#    Frost, Nature, Shadow, or Arcane-immune mobs, boss adds, and bosses like Al'ar or The Curator).
+#    Buff and aura-based immunities are preserved.
+EpicBosses.Immunities.TBC.RemoveElementalImmunities = 1
+
+#    Applies elemental immunity removal to regular TBC trash, elites, and boss adds as well as bosses.
+#    Set to 0 to only neutralize natural elemental immunities on TBC bosses.
+EpicBosses.Immunities.TBC.RemoveElementalImmunities.AffectNonBosses = 1
+
+#    Bitmask of spell schools to strip natural immunities from on TBC creatures:
+#      1 = Physical, 2 = Holy, 4 = Fire, 8 = Nature, 16 = Frost, 32 = Shadow, 64 = Arcane
+#    Default: 126 (2+4+8+16+32+64 = all magic/elemental schools; keeps Physical immunity untouched).
+EpicBosses.Immunities.TBC.RemoveElementalImmunities.SchoolMask = 126
 
 # Additional Creature Entry IDs that should be treated as Bosses for immunity purposes
 # (e.g., untagged optional dungeon bosses & mini-bosses).
@@ -265,7 +282,7 @@ EpicBosses.Immunities.ExcludedDisarmCreatures = "3975,9568,12017,10429,10363,108
 # ------------------------------------------------------------------------------
 # G. EXCLUDED FROM NATURAL ELEMENTAL IMMUNITY REMOVAL ONLY
 # ------------------------------------------------------------------------------
-# Vanilla creatures whose innate magic/elemental immunity is an intentional encounter mechanic:
+# Vanilla and TBC creatures whose innate magic/elemental immunity is an intentional encounter mechanic:
 # - 15275: Emperor Vek'nilash (AQ40 - Twin Emperors: magic-immune twin; Vek'lor is physical-immune)
 EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 
@@ -301,15 +318,15 @@ EpicBosses.Immunities.ExcludedElementalImmunityCreatures = "15275"
 #                   3 = Force custom weapons by ItemID (add: MainHandID [OffHandID] [RangedID]).
 #
 # Examples:
-# - Turn Taragaman the Hungerer  (11520) into Mannoroth via NPC Entry (e17880), scale 1.2, hide Sword:
+# - Turn Taragaman the Hungerer (11520) into Mannoroth via NPC Entry (e17880), scale 1.2, hide Sword:
 #   "11520 e17880 1.2 1"
-# - Turn Mannoroth (17880) into Taragaman the Hungerer  via DisplayID (11520) and force Warglaives of Azzinoth (32837 / 32838):
+# - Turn Mannoroth (17880) into Illidan via DisplayID (21135) and force Warglaives of Azzinoth (32837 / 32838):
 #   "17880 21135 1.0 3 32837 32838 0"
-# - Turn Mannoroth (17880) into Taragaman the Hungerer  via NPC Entry (e11520), copy default scale (0.0) & DB weapons (2):
+# - Turn Mannoroth (17880) into Taragaman the Hungerer via NPC Entry (e11520), copy default scale (0.0) & DB weapons (2):
 #   "17880 e11520 0.0 2"
-# - Keep Taragaman the Hungerer 's (11520) native model (0), resize to 1.5, and hide his weapons (1):
+# - Keep Taragaman the Hungerer's (11520) native model (0), resize to 1.5, and hide his weapons (1):
 #   "11520 0 1.5 1"
-EpicBosses.Appearance.Enable = 1
+EpicBosses.Appearance.Enable = 0
 EpicBosses.Appearance = ""
 
 # ==============================================================================
@@ -324,7 +341,7 @@ EpicBosses.Appearance = ""
 #
 # Example:
 # EpicBosses.Rename = "11520|Mannoroth|The Destructor"
-EpicBosses.Rename.Enable = 1
+EpicBosses.Rename.Enable = 0
 EpicBosses.Rename = ""
 
 # ==============================================================================
@@ -343,7 +360,7 @@ EpicBosses.Rename = ""
 #
 # Example (Set Entry 11520 to Demon [3] or Undead [6]):
 # EpicBosses.CreatureType = "11520 3"
-EpicBosses.CreatureType.Enable = 1
+EpicBosses.CreatureType.Enable = 0
 EpicBosses.CreatureType = ""
 
 # ==============================================================================
