@@ -17,8 +17,11 @@
 #include "SpellDefines.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "SpellAuras.h"
+#include "SpellAuraEffects.h"
 #include "SharedDefines.h"
 #include "DBCStores.h"
+#include <algorithm>
 #include <sstream>
 #include <list>
 #include <set>
@@ -177,10 +180,14 @@ namespace EpicBossConfig
     bool VanillaBossMovementImmunity = true;
     bool VanillaBossDisarmImmunity = true;
 
-    // Vanilla Natural Elemental School Immunity Neutralization (Preserves Buff/Aura Immunities)
+    // Natural Elemental School Immunity Neutralization (Preserves Buff/Aura Immunities)
     bool VanillaRemoveElementalImmunities = true;
     bool VanillaRemoveElementalImmunitiesAffectNonBosses = true;
     uint32 VanillaElementalImmunitySchoolMask = SPELL_SCHOOL_MASK_MAGIC; // 126 = Holy|Fire|Nature|Frost|Shadow|Arcane
+
+    bool TBCRemoveElementalImmunities = true;
+    bool TBCRemoveElementalImmunitiesAffectNonBosses = true;
+    uint32 TBCElementalImmunitySchoolMask = SPELL_SCHOOL_MASK_MAGIC; // 126 = Holy|Fire|Nature|Frost|Shadow|Arcane
 
     std::set<uint32> ForceBossCreatures;
     std::set<uint32> ImmunityExcludedCreatures;
@@ -205,6 +212,14 @@ namespace EpicBossConfig
     std::map<uint32, uint32> CreatureTypes;
     std::set<uint32> BlockNativeAICreatures;
 
+    struct StrippedImmunityEntry
+    {
+        uint32 SpellId = 0;
+        SpellImmunity ImmunityType = IMMUNITY_SCHOOL;
+        uint32 SchoolMask = 0;
+        uint32 KeptSchoolMask = 0;
+    };
+
     struct BossImmunityState
     {
         bool AppliedStunImmunity = false;
@@ -213,6 +228,8 @@ namespace EpicBossConfig
         bool AppliedMovementImmunity = false;
         bool AppliedDisarmImmunity = false;
         uint8 RemovedNaturalSchoolMask = 0;
+        std::vector<uint32> RemovedInnateImmunityAuras;
+        std::vector<StrippedImmunityEntry> StrippedSpellImmunities;
     };
 
     struct CreatureRPState
@@ -259,6 +276,7 @@ namespace EpicBossConfig
     std::mutex NativeTemplateMutex;
     std::unordered_map<uint32, NativeTemplateBackupData> NativeTemplateBackup;
     std::unordered_map<uint32, NativeLocaleBackupData> NativeLocaleBackup;
+    std::unordered_map<uint32, uint32> NativeSchoolMaskBackup;
 
     // Protected strictly by QuerySyncMutex (leaf lock, never nested; SendPacket always outside lock)
     std::mutex QuerySyncMutex;
@@ -268,18 +286,209 @@ namespace EpicBossConfig
 }
 
 template <typename T, typename = void>
-struct HasSpellSchoolImmuneMask : std::false_type {};
+struct HasSnakeSpellSchoolImmuneMask : std::false_type {};
 
 template <typename T>
-struct HasSpellSchoolImmuneMask<T, std::void_t<decltype(std::declval<T const*>()->spell_school_immune_mask)>> : std::true_type {};
+struct HasSnakeSpellSchoolImmuneMask<T, std::void_t<decltype(std::declval<T const*>()->spell_school_immune_mask)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasPascalSpellSchoolImmuneMask : std::false_type {};
 
 template <typename T>
-static uint32 GetNativeSchoolImmuneMask(T const* cInfo)
+struct HasPascalSpellSchoolImmuneMask<T, std::void_t<decltype(std::declval<T const*>()->SpellSchoolImmuneMask)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasCamelSpellSchoolImmuneMask : std::false_type {};
+
+template <typename T>
+struct HasCamelSpellSchoolImmuneMask<T, std::void_t<decltype(std::declval<T const*>()->spellSchoolImmuneMask)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasSchoolImmuneMask : std::false_type {};
+
+template <typename T>
+struct HasSchoolImmuneMask<T, std::void_t<decltype(std::declval<T const*>()->SchoolImmuneMask)>> : std::true_type {};
+
+template <typename T>
+static uint32 GetTemplateSchoolImmuneMaskField(T const* cInfo)
 {
-    if constexpr (HasSpellSchoolImmuneMask<T>::value)
-        return cInfo ? cInfo->spell_school_immune_mask : 0u;
+    if (!cInfo)
+        return 0u;
+    if constexpr (HasSnakeSpellSchoolImmuneMask<T>::value)
+        return cInfo->spell_school_immune_mask;
+    else if constexpr (HasPascalSpellSchoolImmuneMask<T>::value)
+        return cInfo->SpellSchoolImmuneMask;
+    else if constexpr (HasCamelSpellSchoolImmuneMask<T>::value)
+        return cInfo->spellSchoolImmuneMask;
+    else if constexpr (HasSchoolImmuneMask<T>::value)
+        return cInfo->SchoolImmuneMask;
     else
         return 0u;
+}
+
+template <typename T>
+static void SetTemplateSchoolImmuneMaskField(T* cInfo, uint32 mask)
+{
+    if (!cInfo)
+        return;
+    if constexpr (HasSnakeSpellSchoolImmuneMask<T>::value)
+        cInfo->spell_school_immune_mask = mask;
+    else if constexpr (HasPascalSpellSchoolImmuneMask<T>::value)
+        cInfo->SpellSchoolImmuneMask = mask;
+    else if constexpr (HasCamelSpellSchoolImmuneMask<T>::value)
+        cInfo->spellSchoolImmuneMask = mask;
+    else if constexpr (HasSchoolImmuneMask<T>::value)
+        cInfo->SchoolImmuneMask = mask;
+}
+
+template <typename T, typename = void>
+struct HasGetSpawnIdMethod : std::false_type {};
+
+template <typename T>
+struct HasGetSpawnIdMethod<T, std::void_t<decltype(std::declval<T const*>()->GetSpawnId())>> : std::true_type {};
+
+static uint32 GetCreatureSpawnIdSafe(Creature const* creature)
+{
+    if (!creature)
+        return 0u;
+    if constexpr (HasGetSpawnIdMethod<Creature>::value)
+        return creature->GetSpawnId();
+    else
+        return 0u;
+}
+
+template <typename T, typename = void>
+struct HasPublicSpellImmune : std::false_type {};
+
+template <typename T>
+struct HasPublicSpellImmune<T, std::void_t<decltype(std::declval<T const*>()->m_spellImmune[IMMUNITY_SCHOOL])>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasPairSecondSpellId : std::false_type {};
+
+template <typename T>
+struct HasPairSecondSpellId<T, std::void_t<decltype(std::declval<T const&>().first), decltype(std::declval<T const&>().second.spellId)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasPairSecondIntegral : std::false_type {};
+
+template <typename T>
+struct HasPairSecondIntegral<T, std::void_t<decltype(std::declval<T const&>().first), decltype(std::declval<T const&>().second)>>
+    : std::bool_constant<std::is_integral_v<std::decay_t<decltype(std::declval<T const&>().second)>>> {};
+
+template <typename T, typename = void>
+struct HasDirectSpellId : std::false_type {};
+
+template <typename T>
+struct HasDirectSpellId<T, std::void_t<decltype(std::declval<T const&>().spellId), decltype(std::declval<T const&>().type)>> : std::true_type {};
+
+template <typename UnitT>
+static std::vector<EpicBossConfig::StrippedImmunityEntry> CollectSpellImmuneEntries(UnitT const* unit, SpellImmunity immType)
+{
+    std::vector<EpicBossConfig::StrippedImmunityEntry> result;
+    if constexpr (HasPublicSpellImmune<UnitT>::value)
+    {
+        auto const& container = unit->m_spellImmune[immType];
+        for (auto const& elem : container)
+        {
+            using ElemT = std::decay_t<decltype(elem)>;
+            if constexpr (HasPairSecondSpellId<ElemT>::value)
+            {
+                result.push_back({ static_cast<uint32>(elem.second.spellId), immType, static_cast<uint32>(elem.first), 0u });
+            }
+            else if constexpr (HasPairSecondIntegral<ElemT>::value)
+            {
+                result.push_back({ static_cast<uint32>(elem.second), immType, static_cast<uint32>(elem.first), 0u });
+            }
+            else if constexpr (HasDirectSpellId<ElemT>::value)
+            {
+                result.push_back({ static_cast<uint32>(elem.spellId), immType, static_cast<uint32>(elem.type), 0u });
+            }
+        }
+    }
+    return result;
+}
+
+static uint32 GetOriginalNativeSchoolImmuneMask(uint32 entry, CreatureTemplate const* cInfo)
+{
+    {
+        std::lock_guard<std::mutex> tplLock(EpicBossConfig::NativeTemplateMutex);
+        auto it = EpicBossConfig::NativeSchoolMaskBackup.find(entry);
+        if (it != EpicBossConfig::NativeSchoolMaskBackup.end())
+            return it->second;
+    }
+    return GetTemplateSchoolImmuneMaskField(cInfo);
+}
+
+static bool IsInCreatureAddonAuras(Creature const* creature, uint32 spellId)
+{
+    auto hasAuraInAddon = [spellId](CreatureAddon const* addon) -> bool
+    {
+        if (!addon)
+            return false;
+        for (uint32 id : addon->auras)
+            if (id == spellId)
+                return true;
+        return false;
+    };
+
+    uint32 masterEntry = creature->GetEntry();
+    if (hasAuraInAddon(sObjectMgr->GetCreatureTemplateAddon(masterEntry)))
+        return true;
+
+    if (CreatureTemplate const* cInfo = creature->GetCreatureTemplate())
+    {
+        if (cInfo->Entry != masterEntry && hasAuraInAddon(sObjectMgr->GetCreatureTemplateAddon(cInfo->Entry)))
+            return true;
+    }
+
+    if (uint32 spawnId = GetCreatureSpawnIdSafe(creature))
+    {
+        if (hasAuraInAddon(sObjectMgr->GetCreatureAddon(spawnId)))
+            return true;
+    }
+
+    return false;
+}
+
+static bool IsPureSchoolImmunitySpell(SpellInfo const* spellInfo)
+{
+    if (!spellInfo)
+        return false;
+
+    bool foundImmunity = false;
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        if (spellInfo->Effects[i].Effect == 0)
+            continue;
+
+        if (spellInfo->Effects[i].Effect != SPELL_EFFECT_APPLY_AURA ||
+            (spellInfo->Effects[i].ApplyAuraName != SPELL_AURA_SCHOOL_IMMUNITY &&
+             spellInfo->Effects[i].ApplyAuraName != SPELL_AURA_DAMAGE_IMMUNITY))
+        {
+            return false;
+        }
+        foundImmunity = true;
+    }
+    return foundImmunity;
+}
+
+static uint32 GetSpellImmunitySchoolMask(SpellInfo const* spellInfo)
+{
+    if (!spellInfo)
+        return 0u;
+
+    uint32 mask = 0u;
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        if (spellInfo->Effects[i].Effect == SPELL_EFFECT_APPLY_AURA &&
+            (spellInfo->Effects[i].ApplyAuraName == SPELL_AURA_SCHOOL_IMMUNITY ||
+             spellInfo->Effects[i].ApplyAuraName == SPELL_AURA_DAMAGE_IMMUNITY))
+        {
+            mask |= (static_cast<uint32>(spellInfo->Effects[i].MiscValue) & 0x7Fu);
+        }
+    }
+    return mask;
 }
 
 static std::string TrimString(const std::string& str)
@@ -422,7 +631,7 @@ static void ResolveEntryQueryOverrides(
     }
 }
 
-// Applies or restores CreatureTemplate (Name, SubName, type) and CreatureLocale purely in server RAM.
+// Applies or restores CreatureTemplate (Name, SubName, type, spell_school_immune_mask) and CreatureLocale purely in server RAM.
 // Ensures CMSG_CREATURE_QUERY (including non-English client locales like frFR) always returns the live RAM values.
 static void ApplyOrRevertRAMCreatureTemplateOverrides()
 {
@@ -435,6 +644,16 @@ static void ApplyOrRevertRAMCreatureTemplateOverrides()
     std::map<uint32, RenameData> configuredRenames;
     std::set<uint32> activeQueryEntries;
     std::set<uint32> touchedEntries;
+
+    bool stripImmunitiesActive = false;
+    bool vanillaStrip = false;
+    bool vanillaAffectNonBosses = false;
+    uint32 vanillaStripMask = 0u;
+    bool tbcStrip = false;
+    bool tbcAffectNonBosses = false;
+    uint32 tbcStripMask = 0u;
+    std::set<uint32> forceBossCreatures;
+    std::set<uint32> excludedElementalCreatures;
 
     {
         std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
@@ -460,6 +679,19 @@ static void ApplyOrRevertRAMCreatureTemplateOverrides()
                     activeQueryEntries.insert(kv.first);
                     touchedEntries.insert(kv.first);
                 }
+            }
+
+            if (EpicBossConfig::ImmunitiesEnable)
+            {
+                stripImmunitiesActive      = true;
+                vanillaStrip               = EpicBossConfig::VanillaRemoveElementalImmunities;
+                vanillaAffectNonBosses     = EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses;
+                vanillaStripMask           = EpicBossConfig::VanillaElementalImmunitySchoolMask & 0x7Fu;
+                tbcStrip                   = EpicBossConfig::TBCRemoveElementalImmunities;
+                tbcAffectNonBosses         = EpicBossConfig::TBCRemoveElementalImmunitiesAffectNonBosses;
+                tbcStripMask               = EpicBossConfig::TBCElementalImmunitySchoolMask & 0x7Fu;
+                forceBossCreatures         = EpicBossConfig::ForceBossCreatures;
+                excludedElementalCreatures = EpicBossConfig::ElementalImmunityExcludedCreatures;
             }
 
             for (auto const& kv : EpicBossConfig::Appearances)
@@ -501,6 +733,13 @@ static void ApplyOrRevertRAMCreatureTemplateOverrides()
                 mutableLocale->Name = kv.second.Name;
                 mutableLocale->Title = kv.second.Title;
             }
+        }
+
+        // 2b. Restore all previously stripped CreatureTemplate spell_school_immune_mask values in RAM
+        for (auto const& kv : EpicBossConfig::NativeSchoolMaskBackup)
+        {
+            if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(kv.first))
+                SetTemplateSchoolImmuneMaskField(const_cast<CreatureTemplate*>(cInfo), kv.second);
         }
 
         auto ensureTemplateBackedUp = [](uint32 entry, CreatureTemplate const* cInfo)
@@ -627,6 +866,78 @@ static void ApplyOrRevertRAMCreatureTemplateOverrides()
                             activeQueryEntries.insert(diffEntry);
                         }
                     }
+                }
+            }
+        }
+
+        // 5. Strip native spell_school_immune_mask in RAM for eligible Vanilla & TBC templates
+        if (stripImmunitiesActive && (vanillaStrip || tbcStrip))
+        {
+            auto&& templatesStore = sObjectMgr->GetCreatureTemplates();
+            auto const* templatesPtr = [&]()
+            {
+                if constexpr (std::is_pointer_v<std::remove_reference_t<decltype(templatesStore)>>)
+                    return templatesStore;
+                else
+                    return &templatesStore;
+            }();
+
+            if (templatesPtr)
+            {
+                for (auto const& kv : *templatesPtr)
+                {
+                    uint32 entry = kv.first;
+                    CreatureTemplate const& tpl = kv.second;
+
+                    uint32 nativeMask = GetTemplateSchoolImmuneMaskField(&tpl);
+                    if (nativeMask == 0u)
+                        continue;
+
+                    uint32 targetMask = 0u;
+                    bool affectNonBosses = false;
+                    if (tpl.expansion == 0 && vanillaStrip)
+                    {
+                        targetMask = vanillaStripMask;
+                        affectNonBosses = vanillaAffectNonBosses;
+                    }
+                    else if (tpl.expansion == 1 && tbcStrip)
+                    {
+                        targetMask = tbcStripMask;
+                        affectNonBosses = tbcAffectNonBosses;
+                    }
+
+                    if (targetMask == 0u || (nativeMask & targetMask) == 0u)
+                        continue;
+
+                    // Preserve full invulnerability templates (mask 127) when Physical is not targeted
+                    if (nativeMask == SPELL_SCHOOL_MASK_ALL && (targetMask & SPELL_SCHOOL_MASK_NORMAL) == 0u)
+                        continue;
+
+                    if (excludedElementalCreatures.count(entry) > 0)
+                        continue;
+
+                    if (tpl.type == CREATURE_TYPE_CRITTER || tpl.npcflag != 0 || ((tpl.flags_extra & 0x00008082) != 0))
+                        continue;
+
+                    if (FactionTemplateEntry const* ft = sFactionTemplateStore.LookupEntry(tpl.faction))
+                    {
+                        if ((ft->ourMask & 7) != 0 || (ft->friendlyMask & 7) != 0)
+                            continue;
+                    }
+
+                    if (!affectNonBosses)
+                    {
+                        bool isBossTpl = (forceBossCreatures.count(entry) > 0) ||
+                                         ((tpl.type_flags & 0x00000004) != 0) ||
+                                         (tpl.rank == 2) ||
+                                         (tpl.rank == 3) ||
+                                         ((tpl.flags_extra & 0x00000001) != 0);
+                        if (!isBossTpl)
+                            continue;
+                    }
+
+                    EpicBossConfig::NativeSchoolMaskBackup.emplace(entry, nativeMask);
+                    SetTemplateSchoolImmuneMaskField(const_cast<CreatureTemplate*>(&tpl), nativeMask & ~targetMask);
                 }
             }
         }
@@ -1120,7 +1431,7 @@ static void ApplyOrRevertCreatureRPState(Creature* creature, bool allowAISwapNow
     }
 }
 
-static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
+static void ApplyOrUpdateVanillaBossImmunities(Creature* creature, bool isInitialSpawn = false)
 {
     if (!creature || !creature->IsInWorld() || creature->IsCritter())
         return;
@@ -1129,59 +1440,108 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
     if (!cInfo)
         return;
 
-    std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
-
     uint64 guid = creature->GetGUID().GetRawValue();
     uint32 masterEntry = creature->GetEntry();
     uint32 templateEntry = cInfo->Entry;
 
-    bool isTrigger = creature->IsTrigger() || ((cInfo->flags_extra & 0x00000080) != 0);
-    bool isSummon = creature->IsSummon() || creature->IsPet() || creature->IsGuardian() || IsPlayerOwnedOrControlled(creature);
-    bool isForcedBoss = EpicBossConfig::ForceBossCreatures.count(masterEntry) > 0 ||
-                        EpicBossConfig::ForceBossCreatures.count(templateEntry) > 0;
-    bool isAnyBoss = isForcedBoss ||
-                     creature->IsDungeonBoss() ||
-                     ((cInfo->type_flags & 0x00000004) != 0) ||
-                     (cInfo->rank == 2) ||
-                     (cInfo->rank == 3) ||
-                     creature->isWorldBoss();
+    // Read true native DB school mask before acquiring ConfigMutex (NativeTemplateMutex stays a leaf lock)
+    uint32 nativeSchoolMask = GetOriginalNativeSchoolImmuneMask(templateEntry, cInfo);
+    if (nativeSchoolMask == 0u && masterEntry != templateEntry)
+        nativeSchoolMask = GetOriginalNativeSchoolImmuneMask(masterEntry, sObjectMgr->GetCreatureTemplate(masterEntry));
 
-    bool isEligibleVanillaBoss = EpicBossConfig::Enable &&
-                                 EpicBossConfig::ImmunitiesEnable &&
-                                 (cInfo->expansion == 0) &&
-                                 isAnyBoss &&
-                                 !isTrigger &&
-                                 !isSummon &&
-                                 !IsFriendlyOrCityNPC(creature, cInfo);
+    bool shouldHaveStun = false;
+    bool shouldHaveSilenceInterrupt = false;
+    bool shouldHaveCC = false;
+    bool shouldHaveMovement = false;
+    bool shouldHaveDisarm = false;
+    uint8 targetStripMask = 0u;
 
-    bool isExcludedAll = EpicBossConfig::ImmunityExcludedCreatures.count(masterEntry) > 0 ||
-                         EpicBossConfig::ImmunityExcludedCreatures.count(templateEntry) > 0;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
 
-    bool isExcludedStun = isExcludedAll ||
-                          EpicBossConfig::StunImmunityExcludedCreatures.count(masterEntry) > 0 ||
-                          EpicBossConfig::StunImmunityExcludedCreatures.count(templateEntry) > 0;
+        bool isTrigger = creature->IsTrigger() || ((cInfo->flags_extra & 0x00000080) != 0);
+        bool isSummon = creature->IsSummon() || creature->IsPet() || creature->IsGuardian() || IsPlayerOwnedOrControlled(creature);
+        bool isPlayerControlled = creature->IsPet() || creature->IsGuardian() || IsPlayerOwnedOrControlled(creature);
+        bool isFriendly = IsFriendlyOrCityNPC(creature, cInfo);
 
-    bool isExcludedSilenceInterrupt = isExcludedAll ||
-                                      EpicBossConfig::SilenceInterruptExcludedCreatures.count(masterEntry) > 0 ||
-                                      EpicBossConfig::SilenceInterruptExcludedCreatures.count(templateEntry) > 0;
+        bool isForcedBoss = EpicBossConfig::ForceBossCreatures.count(masterEntry) > 0 ||
+                            EpicBossConfig::ForceBossCreatures.count(templateEntry) > 0;
+        bool isAnyBoss = isForcedBoss ||
+                         creature->IsDungeonBoss() ||
+                         ((cInfo->type_flags & 0x00000004) != 0) ||
+                         (cInfo->rank == 2) ||
+                         (cInfo->rank == 3) ||
+                         creature->isWorldBoss();
 
-    bool isExcludedCC = isExcludedAll ||
-                        EpicBossConfig::CrowdControlExcludedCreatures.count(masterEntry) > 0 ||
-                        EpicBossConfig::CrowdControlExcludedCreatures.count(templateEntry) > 0;
+        bool isEligibleVanillaBoss = EpicBossConfig::Enable &&
+                                     EpicBossConfig::ImmunitiesEnable &&
+                                     (cInfo->expansion == 0) &&
+                                     isAnyBoss &&
+                                     !isTrigger &&
+                                     !isSummon &&
+                                     !isFriendly;
 
-    bool isExcludedMovement = isExcludedAll ||
-                              EpicBossConfig::MovementExcludedCreatures.count(masterEntry) > 0 ||
-                              EpicBossConfig::MovementExcludedCreatures.count(templateEntry) > 0;
+        bool isExcludedAll = EpicBossConfig::ImmunityExcludedCreatures.count(masterEntry) > 0 ||
+                             EpicBossConfig::ImmunityExcludedCreatures.count(templateEntry) > 0;
 
-    bool isExcludedDisarm = isExcludedAll ||
-                            EpicBossConfig::DisarmExcludedCreatures.count(masterEntry) > 0 ||
-                            EpicBossConfig::DisarmExcludedCreatures.count(templateEntry) > 0;
+        bool isExcludedStun = isExcludedAll ||
+                              EpicBossConfig::StunImmunityExcludedCreatures.count(masterEntry) > 0 ||
+                              EpicBossConfig::StunImmunityExcludedCreatures.count(templateEntry) > 0;
 
-    bool shouldHaveStun             = isEligibleVanillaBoss && EpicBossConfig::VanillaBossStunImmunity && !isExcludedStun;
-    bool shouldHaveSilenceInterrupt = isEligibleVanillaBoss && EpicBossConfig::VanillaBossSilenceInterruptImmunity && !isExcludedSilenceInterrupt;
-    bool shouldHaveCC               = isEligibleVanillaBoss && EpicBossConfig::VanillaBossCrowdControlImmunity && !isExcludedCC;
-    bool shouldHaveMovement         = isEligibleVanillaBoss && EpicBossConfig::VanillaBossMovementImmunity && !isExcludedMovement;
-    bool shouldHaveDisarm           = isEligibleVanillaBoss && EpicBossConfig::VanillaBossDisarmImmunity && !isExcludedDisarm;
+        bool isExcludedSilenceInterrupt = isExcludedAll ||
+                                          EpicBossConfig::SilenceInterruptExcludedCreatures.count(masterEntry) > 0 ||
+                                          EpicBossConfig::SilenceInterruptExcludedCreatures.count(templateEntry) > 0;
+
+        bool isExcludedCC = isExcludedAll ||
+                            EpicBossConfig::CrowdControlExcludedCreatures.count(masterEntry) > 0 ||
+                            EpicBossConfig::CrowdControlExcludedCreatures.count(templateEntry) > 0;
+
+        bool isExcludedMovement = isExcludedAll ||
+                                  EpicBossConfig::MovementExcludedCreatures.count(masterEntry) > 0 ||
+                                  EpicBossConfig::MovementExcludedCreatures.count(templateEntry) > 0;
+
+        bool isExcludedDisarm = isExcludedAll ||
+                                EpicBossConfig::DisarmExcludedCreatures.count(masterEntry) > 0 ||
+                                EpicBossConfig::DisarmExcludedCreatures.count(templateEntry) > 0;
+
+        shouldHaveStun             = isEligibleVanillaBoss && EpicBossConfig::VanillaBossStunImmunity && !isExcludedStun;
+        shouldHaveSilenceInterrupt = isEligibleVanillaBoss && EpicBossConfig::VanillaBossSilenceInterruptImmunity && !isExcludedSilenceInterrupt;
+        shouldHaveCC               = isEligibleVanillaBoss && EpicBossConfig::VanillaBossCrowdControlImmunity && !isExcludedCC;
+        shouldHaveMovement         = isEligibleVanillaBoss && EpicBossConfig::VanillaBossMovementImmunity && !isExcludedMovement;
+        shouldHaveDisarm           = isEligibleVanillaBoss && EpicBossConfig::VanillaBossDisarmImmunity && !isExcludedDisarm;
+
+        bool isExcludedElemental = EpicBossConfig::ElementalImmunityExcludedCreatures.count(masterEntry) > 0 ||
+                                   EpicBossConfig::ElementalImmunityExcludedCreatures.count(templateEntry) > 0;
+
+        bool expansionElementalEnabled = false;
+        bool expansionAffectNonBosses = false;
+        uint32 expansionSchoolMask = 0u;
+
+        if (cInfo->expansion == 0)
+        {
+            expansionElementalEnabled = EpicBossConfig::VanillaRemoveElementalImmunities;
+            expansionAffectNonBosses  = EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses;
+            expansionSchoolMask       = EpicBossConfig::VanillaElementalImmunitySchoolMask;
+        }
+        else if (cInfo->expansion == 1)
+        {
+            expansionElementalEnabled = EpicBossConfig::TBCRemoveElementalImmunities;
+            expansionAffectNonBosses  = EpicBossConfig::TBCRemoveElementalImmunitiesAffectNonBosses;
+            expansionSchoolMask       = EpicBossConfig::TBCElementalImmunitySchoolMask;
+        }
+
+        bool isEligibleForElementalStrip = EpicBossConfig::Enable &&
+                                           EpicBossConfig::ImmunitiesEnable &&
+                                           expansionElementalEnabled &&
+                                           (isAnyBoss || expansionAffectNonBosses) &&
+                                           !isExcludedElemental &&
+                                           !isTrigger &&
+                                           !isPlayerControlled &&
+                                           !isFriendly;
+
+        if (isEligibleForElementalStrip)
+            targetStripMask = static_cast<uint8>(expansionSchoolMask & 0x7Fu);
+    }
 
     EpicBossConfig::BossImmunityState state;
     {
@@ -1331,81 +1691,311 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
         stateChanged = true;
     }
 
-    // 6. Neutralize Natural Vanilla Elemental School Immunities (Preserves Buff/Aura Immunities)
-    bool isExcludedElemental = EpicBossConfig::ElementalImmunityExcludedCreatures.count(masterEntry) > 0 ||
-                               EpicBossConfig::ElementalImmunityExcludedCreatures.count(templateEntry) > 0;
-
-    bool isEligibleForElementalStrip = EpicBossConfig::Enable &&
-                                       EpicBossConfig::ImmunitiesEnable &&
-                                       EpicBossConfig::VanillaRemoveElementalImmunities &&
-                                       (cInfo->expansion == 0) &&
-                                       (isAnyBoss || EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses) &&
-                                       !isExcludedElemental &&
-                                       !isTrigger &&
-                                       !isSummon &&
-                                       !IsFriendlyOrCityNPC(creature, cInfo);
-
+    // 6. Neutralize Natural Vanilla & TBC Elemental School Immunities
+    //    - Strips innate/permanent elemental immunities present at spawn or out of combat
+    //    - Strictly preserves timed combat shields, externally cast shields, full invulnerabilities (mask 127),
+    //      and mid-combat script-applied strat immunities
     constexpr uint32 placeholderSpellId = std::numeric_limits<uint32>::max();
-    uint32 nativeSchoolMask = GetNativeSchoolImmuneMask(cInfo);
-    uint8 targetStripMask = isEligibleForElementalStrip
-        ? static_cast<uint8>(EpicBossConfig::VanillaElementalImmunitySchoolMask & 0x7Fu)
-        : 0u;
+    bool allowDirectMaskStrip = isInitialSpawn || !creature->IsInCombat();
 
-    if (targetStripMask != 0)
+    // 6a. Restore any previously stripped immunities/auras that no longer match targetStripMask (live .reload config)
+    if (!state.RemovedInnateImmunityAuras.empty())
     {
-        if (nativeSchoolMask != 0 && (nativeSchoolMask & targetStripMask) != 0)
+        std::vector<uint32> remainingAuras;
+        for (uint32 spellId : state.RemovedInnateImmunityAuras)
         {
-            creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, nativeSchoolMask, false);
-            creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, nativeSchoolMask, false);
-            creature->ApplySpellImmune(placeholderSpellId, IMMUNITY_SCHOOL, nativeSchoolMask, false);
+            SpellInfo const* sInfo = sSpellMgr->GetSpellInfo(spellId);
+            uint32 sMask = GetSpellImmunitySchoolMask(sInfo);
+            bool stillShouldStrip = (targetStripMask != 0u) && (sMask != 0u) && ((sMask & targetStripMask) == sMask);
 
-            uint32 keptNativeMask = nativeSchoolMask & ~static_cast<uint32>(targetStripMask);
-            if (keptNativeMask != 0)
+            if (stillShouldStrip)
             {
-                for (uint8 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+                remainingAuras.push_back(spellId);
+            }
+            else
+            {
+                if (sInfo && !creature->HasAura(spellId))
+                    creature->AddAura(spellId, creature);
+                stateChanged = true;
+            }
+        }
+        state.RemovedInnateImmunityAuras = std::move(remainingAuras);
+    }
+
+    if (!state.StrippedSpellImmunities.empty())
+    {
+        std::vector<EpicBossConfig::StrippedImmunityEntry> remainingStripped;
+        for (auto const& entry : state.StrippedSpellImmunities)
+        {
+            uint32 strippedBits = entry.SchoolMask & ~entry.KeptSchoolMask;
+            bool stillShouldStrip = (targetStripMask != 0u) && (strippedBits != 0u) && ((strippedBits & targetStripMask) == strippedBits);
+
+            if (stillShouldStrip)
+            {
+                remainingStripped.push_back(entry);
+            }
+            else
+            {
+                if (entry.KeptSchoolMask != 0u)
+                    creature->ApplySpellImmune(entry.SpellId, entry.ImmunityType, entry.KeptSchoolMask, false);
+
+                bool isAuraBased = (entry.SpellId != 0u && entry.SpellId != placeholderSpellId && sSpellMgr->GetSpellInfo(entry.SpellId) != nullptr);
+                if (!isAuraBased || creature->HasAura(entry.SpellId))
+                    creature->ApplySpellImmune(entry.SpellId, entry.ImmunityType, entry.SchoolMask, true);
+
+                stateChanged = true;
+            }
+        }
+        state.StrippedSpellImmunities = std::move(remainingStripped);
+    }
+
+    auto trackStrippedEntry = [&](EpicBossConfig::StrippedImmunityEntry const& entry)
+    {
+        for (auto const& existing : state.StrippedSpellImmunities)
+        {
+            if (existing.SpellId == entry.SpellId &&
+                existing.ImmunityType == entry.ImmunityType &&
+                existing.SchoolMask == entry.SchoolMask)
+            {
+                return;
+            }
+        }
+        state.StrippedSpellImmunities.push_back(entry);
+        stateChanged = true;
+    };
+
+    auto trackRemovedAura = [&](uint32 spellId)
+    {
+        if (std::find(state.RemovedInnateImmunityAuras.begin(), state.RemovedInnateImmunityAuras.end(), spellId) == state.RemovedInnateImmunityAuras.end())
+        {
+            state.RemovedInnateImmunityAuras.push_back(spellId);
+            stateChanged = true;
+        }
+    };
+
+    auto isEligibleInnateImmunityAura = [&](Aura const* aura, SpellInfo const* spellInfo, uint32 auraSchoolMask) -> bool
+    {
+        if (!aura || !spellInfo)
+            return false;
+
+        // Never touch timed combat buffs / shields (Divine Shield, Ice Block, temporary spell shields, etc.)
+        if (!aura->IsPermanent())
+            return false;
+
+        // Never touch shields applied by another unit (e.g., Lady Vashj Shield Generators, crystals, players)
+        ObjectGuid casterGuid = aura->GetCasterGUID();
+        if (casterGuid && casterGuid != creature->GetGUID())
+            return false;
+
+        // Never touch full invulnerability (Physical + Magic) or schools excluded from SchoolMask
+        if (auraSchoolMask == 0u || (auraSchoolMask & targetStripMask) != auraSchoolMask)
+            return false;
+
+        // Out of combat (or initial spawn): permanent self-applied pure school immunity or addon/passive aura is innate
+        // Mid-combat: strictly restrict to addon or passive auras so combat-triggered strat buffs are never touched
+        if (IsInCreatureAddonAuras(creature, spellInfo->Id) || spellInfo->IsPassive())
+            return true;
+
+        return allowDirectMaskStrip && IsPureSchoolImmunitySpell(spellInfo);
+    };
+
+    // 6b. Primary path: directly inspect m_spellImmune[IMMUNITY_SCHOOL] and [IMMUNITY_DAMAGE]
+    //     Handles combined masks (e.g., Fire|Nature), exact spellIds, template immunities, and SmartAI/Reset immunities
+    if (targetStripMask != 0u)
+    {
+        if constexpr (HasPublicSpellImmune<Unit>::value)
+        {
+            std::vector<uint32> aurasToRemove;
+            std::vector<EpicBossConfig::StrippedImmunityEntry> entriesToStrip;
+
+            auto scanImmunityBucket = [&](SpellImmunity immType)
+            {
+                auto entries = CollectSpellImmuneEntries(creature, immType);
+                for (auto const& entry : entries)
                 {
-                    uint8 schoolBit = static_cast<uint8>(1u << school);
-                    if ((keptNativeMask & schoolBit) != 0)
+                    uint32 mask = entry.SchoolMask & 0x7Fu;
+                    if (mask == 0u || (mask & targetStripMask) == 0u)
+                        continue;
+
+                    // Preserve full invulnerability (mask 127) when Physical is not targeted
+                    if (mask == SPELL_SCHOOL_MASK_ALL && (targetStripMask & SPELL_SCHOOL_MASK_NORMAL) == 0u)
+                        continue;
+
+                    bool isTemplateOrDirect = (entry.SpellId == 0u || entry.SpellId == placeholderSpellId);
+                    if (isTemplateOrDirect)
                     {
-                        creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, false);
-                        creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, true);
+                        if (!allowDirectMaskStrip)
+                            continue;
+
+                        uint32 keptMask = mask & ~static_cast<uint32>(targetStripMask);
+                        entriesToStrip.push_back({ entry.SpellId, immType, entry.SchoolMask, keptMask });
+                        continue;
+                    }
+
+                    if (Aura const* aura = creature->GetAura(entry.SpellId))
+                    {
+                        SpellInfo const* spellInfo = aura->GetSpellInfo();
+                        if (!isEligibleInnateImmunityAura(aura, spellInfo, mask))
+                            continue;
+
+                        if (IsPureSchoolImmunitySpell(spellInfo))
+                        {
+                            if (std::find(aurasToRemove.begin(), aurasToRemove.end(), entry.SpellId) == aurasToRemove.end())
+                                aurasToRemove.push_back(entry.SpellId);
+                        }
+                        else
+                        {
+                            entriesToStrip.push_back({ entry.SpellId, immType, entry.SchoolMask, 0u });
+                        }
+                    }
+                    else if (allowDirectMaskStrip)
+                    {
+                        uint32 keptMask = mask & ~static_cast<uint32>(targetStripMask);
+                        entriesToStrip.push_back({ entry.SpellId, immType, entry.SchoolMask, keptMask });
                     }
                 }
+            };
+
+            scanImmunityBucket(IMMUNITY_SCHOOL);
+            scanImmunityBucket(IMMUNITY_DAMAGE);
+
+            for (uint32 spellId : aurasToRemove)
+            {
+                creature->RemoveAurasDueToSpell(spellId);
+                trackRemovedAura(spellId);
+            }
+
+            for (auto const& entry : entriesToStrip)
+            {
+                creature->ApplySpellImmune(entry.SpellId, entry.ImmunityType, entry.SchoolMask, false);
+                if (entry.KeptSchoolMask != 0u)
+                    creature->ApplySpellImmune(entry.SpellId, entry.ImmunityType, entry.KeptSchoolMask, true);
+                trackStrippedEntry(entry);
+            }
+        }
+        else
+        {
+            // Fallback path if m_spellImmune is non-public in this core build
+            if (allowDirectMaskStrip)
+            {
+                if (nativeSchoolMask != 0u &&
+                    (nativeSchoolMask & targetStripMask) != 0u &&
+                    !(nativeSchoolMask == SPELL_SCHOOL_MASK_ALL && (targetStripMask & SPELL_SCHOOL_MASK_NORMAL) == 0u))
+                {
+                    creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, nativeSchoolMask, false);
+                    creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, nativeSchoolMask, false);
+                    creature->ApplySpellImmune(placeholderSpellId, IMMUNITY_SCHOOL, nativeSchoolMask, false);
+
+                    uint32 keptNativeMask = nativeSchoolMask & ~static_cast<uint32>(targetStripMask);
+                    if (keptNativeMask != 0u)
+                    {
+                        for (uint8 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+                        {
+                            uint8 schoolBit = static_cast<uint8>(1u << school);
+                            if ((keptNativeMask & schoolBit) != 0u)
+                            {
+                                creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, false);
+                                creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, true);
+                            }
+                        }
+                    }
+                }
+
+                if ((targetStripMask & SPELL_SCHOOL_MASK_MAGIC) == SPELL_SCHOOL_MASK_MAGIC)
+                {
+                    creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, SPELL_SCHOOL_MASK_MAGIC, false);
+                    creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, SPELL_SCHOOL_MASK_MAGIC, false);
+                }
+            }
+
+            uint8 newRemovedMask = 0u;
+            for (uint8 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+            {
+                uint8 schoolBit = static_cast<uint8>(1u << school);
+                bool hasNativeSchool = (nativeSchoolMask & schoolBit) != 0u;
+
+                if ((targetStripMask & schoolBit) != 0u && allowDirectMaskStrip)
+                {
+                    creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, false);
+                    creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, schoolBit, false);
+                    creature->ApplySpellImmune(placeholderSpellId, IMMUNITY_SCHOOL, schoolBit, false);
+
+                    if (hasNativeSchool)
+                        newRemovedMask |= schoolBit;
+                }
+                else if ((state.RemovedNaturalSchoolMask & schoolBit) != 0u && (targetStripMask & schoolBit) == 0u)
+                {
+                    if (hasNativeSchool)
+                        creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, true);
+                }
+                else if ((state.RemovedNaturalSchoolMask & schoolBit) != 0u)
+                {
+                    newRemovedMask |= schoolBit;
+                }
+            }
+
+            if (newRemovedMask != state.RemovedNaturalSchoolMask)
+            {
+                state.RemovedNaturalSchoolMask = newRemovedMask;
+                stateChanged = true;
             }
         }
 
-        if ((targetStripMask & SPELL_SCHOOL_MASK_MAGIC) == SPELL_SCHOOL_MASK_MAGIC)
+        // 6c. Also scan active aura effects directly (covers both primary and fallback paths)
+        std::vector<uint32> aurasToRemove;
+        std::vector<EpicBossConfig::StrippedImmunityEntry> auraImmunitiesToStrip;
+
+        auto inspectAuraType = [&](AuraType auraType, SpellImmunity immType)
         {
-            creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, SPELL_SCHOOL_MASK_MAGIC, false);
-            creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, SPELL_SCHOOL_MASK_MAGIC, false);
+            Unit::AuraEffectList const& effects = creature->GetAuraEffectsByType(auraType);
+            for (AuraEffect const* aurEff : effects)
+            {
+                if (!aurEff)
+                    continue;
+
+                Aura const* aura = aurEff->GetBase();
+                SpellInfo const* spellInfo = aurEff->GetSpellInfo();
+                uint32 auraSchoolMask = static_cast<uint32>(aurEff->GetMiscValue()) & 0x7Fu;
+
+                if (!isEligibleInnateImmunityAura(aura, spellInfo, auraSchoolMask))
+                    continue;
+
+                if (IsPureSchoolImmunitySpell(spellInfo))
+                {
+                    if (std::find(aurasToRemove.begin(), aurasToRemove.end(), spellInfo->Id) == aurasToRemove.end())
+                        aurasToRemove.push_back(spellInfo->Id);
+                }
+                else
+                {
+                    auraImmunitiesToStrip.push_back({ spellInfo->Id, immType, auraSchoolMask, 0u });
+                }
+            }
+        };
+
+        inspectAuraType(SPELL_AURA_SCHOOL_IMMUNITY, IMMUNITY_SCHOOL);
+        inspectAuraType(SPELL_AURA_DAMAGE_IMMUNITY, IMMUNITY_DAMAGE);
+
+        for (uint32 spellId : aurasToRemove)
+        {
+            creature->RemoveAurasDueToSpell(spellId);
+            trackRemovedAura(spellId);
+        }
+
+        for (auto const& entry : auraImmunitiesToStrip)
+        {
+            creature->ApplySpellImmune(entry.SpellId, entry.ImmunityType, entry.SchoolMask, false);
+            trackStrippedEntry(entry);
         }
     }
-
-    uint8 newRemovedMask = 0u;
-    for (uint8 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+    else if (state.RemovedNaturalSchoolMask != 0u)
     {
-        uint8 schoolBit = static_cast<uint8>(1u << school);
-        bool hasNativeSchool = (nativeSchoolMask & schoolBit) != 0;
-
-        if ((targetStripMask & schoolBit) != 0)
+        for (uint8 school = 0; school < MAX_SPELL_SCHOOL; ++school)
         {
-            creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, false);
-            creature->ApplySpellImmune(0, IMMUNITY_DAMAGE, schoolBit, false);
-            creature->ApplySpellImmune(placeholderSpellId, IMMUNITY_SCHOOL, schoolBit, false);
-
-            if (hasNativeSchool)
-                newRemovedMask |= schoolBit;
-        }
-        else if ((state.RemovedNaturalSchoolMask & schoolBit) != 0)
-        {
-            if (hasNativeSchool)
+            uint8 schoolBit = static_cast<uint8>(1u << school);
+            if ((state.RemovedNaturalSchoolMask & schoolBit) != 0u && (nativeSchoolMask & schoolBit) != 0u)
                 creature->ApplySpellImmune(0, IMMUNITY_SCHOOL, schoolBit, true);
         }
-    }
-
-    if (newRemovedMask != state.RemovedNaturalSchoolMask)
-    {
-        state.RemovedNaturalSchoolMask = newRemovedMask;
+        state.RemovedNaturalSchoolMask = 0u;
         stateChanged = true;
     }
 
@@ -1417,9 +2007,11 @@ static void ApplyOrUpdateVanillaBossImmunities(Creature* creature)
             state.AppliedCrowdControlImmunity ||
             state.AppliedMovementImmunity ||
             state.AppliedDisarmImmunity ||
-            state.RemovedNaturalSchoolMask != 0)
+            state.RemovedNaturalSchoolMask != 0 ||
+            !state.RemovedInnateImmunityAuras.empty() ||
+            !state.StrippedSpellImmunities.empty())
         {
-            EpicBossConfig::ImmunityCache[guid] = state;
+            EpicBossConfig::ImmunityCache[guid] = std::move(state);
         }
         else
         {
@@ -1923,7 +2515,7 @@ public:
                     if (!creature || !creature->IsInWorld())
                         continue;
 
-                    ApplyOrUpdateVanillaBossImmunities(creature);
+                    ApplyOrUpdateVanillaBossImmunities(creature, false);
                     ApplyOrRevertCreatureRPState(creature, true);
                     AttachConfiguredCombatEvents(creature);
                 }
@@ -1966,7 +2558,7 @@ void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
         EpicBossConfig::CreatureTypeEnable  = sConfigMgr->GetOption<bool>("EpicBosses.CreatureType.Enable", true);
         EpicBossConfig::BlockNativeAIEnable = sConfigMgr->GetOption<bool>("EpicBosses.BlockNativeAI.Enable", true);
 
-        // 9. Load Vanilla Boss Immunities Configuration (TBC/WotLK Standardization)
+        // 9. Load Vanilla & TBC Boss Immunities Configuration
         EpicBossConfig::ImmunitiesEnable                    = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Enable", true);
         EpicBossConfig::VanillaBossStunImmunity             = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.Stun", true);
         EpicBossConfig::VanillaBossSilenceInterruptImmunity = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.SilenceInterrupt", true);
@@ -1977,6 +2569,10 @@ void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
         EpicBossConfig::VanillaRemoveElementalImmunities                = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities", true);
         EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.AffectNonBosses", true);
         EpicBossConfig::VanillaElementalImmunitySchoolMask              = sConfigMgr->GetOption<uint32>("EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.SchoolMask", SPELL_SCHOOL_MASK_MAGIC);
+
+        EpicBossConfig::TBCRemoveElementalImmunities                = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.TBC.RemoveElementalImmunities", true);
+        EpicBossConfig::TBCRemoveElementalImmunitiesAffectNonBosses = sConfigMgr->GetOption<bool>("EpicBosses.Immunities.TBC.RemoveElementalImmunities.AffectNonBosses", true);
+        EpicBossConfig::TBCElementalImmunitySchoolMask              = sConfigMgr->GetOption<uint32>("EpicBosses.Immunities.TBC.RemoveElementalImmunities.SchoolMask", SPELL_SCHOOL_MASK_MAGIC);
 
         EpicBossConfig::ForceBossCreatures = ParseUInt32Set(sConfigMgr->GetOption<std::string>(
             "EpicBosses.Immunities.ForceBossCreatures",
@@ -2318,8 +2914,45 @@ void Epic_Bosses_CreatureScript::OnCreatureAddWorld(Creature* creature)
     if (!creature)
         return;
 
-    ApplyOrUpdateVanillaBossImmunities(creature);
+    ApplyOrUpdateVanillaBossImmunities(creature, true);
     ApplyOrRevertCreatureRPState(creature, false);
+
+    // Re-check once 200ms after spawn in case LoadCreaturesAddon(), InitializeAI(), or Reset()
+    // applies an innate elemental immunity right after AddToWorld.
+    if (!creature->IsCritter() && !creature->IsPet() && !creature->IsGuardian() && !IsPlayerOwnedOrControlled(creature))
+    {
+        if (CreatureTemplate const* cInfo = creature->GetCreatureTemplate())
+        {
+            if ((cInfo->expansion == 0 || cInfo->expansion == 1) && !IsFriendlyOrCityNPC(creature, cInfo))
+            {
+                bool shouldRecheck = false;
+                {
+                    std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+                    if (EpicBossConfig::Enable && EpicBossConfig::ImmunitiesEnable)
+                    {
+                        shouldRecheck = (cInfo->expansion == 0 && EpicBossConfig::VanillaRemoveElementalImmunities) ||
+                                        (cInfo->expansion == 1 && EpicBossConfig::TBCRemoveElementalImmunities);
+                    }
+                }
+
+                if (shouldRecheck)
+                {
+                    bool isSummonedAdd = creature->IsSummon();
+                    creature->m_Events.AddEvent(new EpicBossCallbackEvent(
+                        [creature, isSummonedAdd]()
+                        {
+                            if (!creature || !creature->IsInWorld() || !creature->IsAlive())
+                                return;
+
+                            // For regular spawns, only strip if still out of combat; for boss-summoned adds, allow initial spawn strip
+                            if (isSummonedAdd || !creature->IsInCombat())
+                                ApplyOrUpdateVanillaBossImmunities(creature, true);
+                        }
+                    ), creature->m_Events.CalculateTime(200));
+                }
+            }
+        }
+    }
 
     uint32 spawnAuraSpellId = 0;
     {
@@ -2371,7 +3004,7 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
     if (!creature)
         return;
 
-    ApplyOrUpdateVanillaBossImmunities(creature);
+    ApplyOrUpdateVanillaBossImmunities(creature, false);
     ApplyOrRevertCreatureRPState(creature, false);
     AttachConfiguredCombatEvents(creature);
 
