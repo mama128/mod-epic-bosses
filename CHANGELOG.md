@@ -4,6 +4,31 @@ All notable changes to **`mod-epic-bosses`** are documented in this file.
 
 ---
 
+## [v1.2.0] — TBC Elemental Immunity Neutralization & Full Innate Immunity Engine
+
+### Added
+- **TBC Natural Elemental Immunity Neutralization (`expansion == 1`):**
+  - `EpicBosses.Immunities.TBC.RemoveElementalImmunities`: Strips innate elemental school immunities on TBC creatures (Outland elementals, Karazhan / SSC / Tempest Keep / Black Temple mobs, and bosses such as *Al'ar* or *The Curator*) while strictly preserving encounter shields and buff-based immunities.
+  - `EpicBosses.Immunities.TBC.RemoveElementalImmunities.AffectNonBosses`: Independently controls whether regular TBC trash, elites, and boss-summoned adds are affected in addition to bosses.
+  - `EpicBosses.Immunities.TBC.RemoveElementalImmunities.SchoolMask`: Independent spell school bitmask for TBC creatures (default `126` = Holy, Fire, Nature, Frost, Shadow, and Arcane; Physical untouched).
+- **Shared Elemental Exclusions:** `EpicBosses.Immunities.ExcludedElementalImmunityCreatures` now supports both Vanilla and TBC creature entries.
+
+### Changed & Improved
+- **Comprehensive Innate Elemental Immunity Handling (Vanilla & TBC):**
+  - Neutralizes native `CreatureTemplate` school immunity masks purely in server RAM (with full backup and restoration on `.reload config`).
+  - Directly inspects `m_spellImmune` (`IMMUNITY_SCHOOL` & `IMMUNITY_DAMAGE`) and strips innate permanent passive / `creature_template_addon` / `creature_addon` elemental immunity auras, fixing previously immune elementals across both Vanilla and TBC (e.g., *Molten Elemental*, *Firelord*, *Abyssal Flamewalker*).
+  - Performs a 200 ms post-spawn re-check so innate immunities applied during `LoadCreaturesAddon()`, `InitializeAI()`, or `Reset()` are reliably neutralized before combat.
+- **Boss-Summoned Add Coverage:** Refined the elemental immunity filter to exclude only player-owned/controlled units (`IsPet()`, `IsGuardian()`, `IsPlayerOwnedOrControlled()`) instead of all summons, allowing boss-summoned elemental adds (e.g., *Ember of Al'ar*, *Flame of Azzinoth*, *Astral Flare*) to be properly stripped while keeping player pets, guardians, and totems untouched.
+- **Strict Encounter Safety:** Timed combat buffs/shields (`!IsPermanent()`), externally cast shields (e.g., Shield Generators, crystals, players), full invulnerability masks (`127` when Physical is excluded), and mid-combat script-applied strat immunities are never stripped.
+- **Vanilla CC Standardization Isolation:** Stun, Silence/Interrupt, Hard CC, Movement, and Disarm immunity upgrades remain strictly scoped to Vanilla (`expansion == 0`) bosses.
+- **Documentation & Config Polish:** Updated `conf/mod_epic_bosses.conf.dist` and `README.md` with the new TBC elemental options and cleaned up configuration examples.
+
+### Upgrading from v1.1.0
+- Backwards-compatible with `v1.1.0` configs: pull the latest changes, re-run CMake, and recompile.
+- Optionally copy the `EpicBosses.Immunities.TBC.RemoveElementalImmunities*` entries from `conf/mod_epic_bosses.conf.dist` into your active `mod_epic_bosses.conf` and run `.reload config`.
+
+---
+
 ## [v1.1.0] — RP Encounter Overhaul & Non-Intrusive Spell Cycle
 
 ### Added
