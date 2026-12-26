@@ -4,7 +4,7 @@
 
 **`mod-epic-bosses`** is a C++ module for **AzerothCore 3.3.5a (Wrath of the Lich King)** designed to enhance immersion ("Game Feel"), combat encounters, and custom RP boss creation.
 
-Entirely driven by its configuration file (requiring no recompilation or database edits), this module lets you attach visual, audio, and atmospheric effects, **non-intrusive custom spell rotations with synchronized animations, threat/aggro resets, standardized TBC/WotLK Vanilla boss immunities, natural Vanilla elemental immunity neutralization, and full RAM-only RP encounter overhauls (constant model & weapon swaps, custom names/titles, creature type overrides, and native AI blocking)** to any creature (`EntryID`).
+Entirely driven by its configuration file (requiring no recompilation or database edits), this module lets you attach visual, audio, and atmospheric effects, **non-intrusive custom spell rotations with synchronized animations, threat/aggro resets, standardized TBC/WotLK Vanilla boss immunities, natural Vanilla & TBC elemental immunity neutralization, and full RAM-only RP encounter overhauls (constant model & weapon swaps, custom names/titles, creature type overrides, and native AI blocking)** to any creature (`EntryID`).
 
 > **Want to scale enemy levels, stats, quest XP, and loot money across Vanilla, TBC, and WotLK?** Check out **[mod-global-scaling](https://github.com/mama128/mod-global-scaling)**.
 >
@@ -116,13 +116,13 @@ Wipes the boss's threat table (`ResetAllThreat()`) on a repeating timer or as a 
 </details>
 
 <details>
-<summary><strong>9. Vanilla Immunities — TBC / WotLK Standardization & Elemental Neutralization (<code>EpicBosses.Immunities</code>)</strong></summary>
+<summary><strong>9. Boss Immunities & Vanilla/TBC Elemental Neutralization (<code>EpicBosses.Immunities</code>)</strong></summary>
 
-In Classic/Vanilla (`expansion == 0`), two opposite issues occur when running encounters on WotLK or scaled level 80 servers:
-1. Many dungeon bosses, rare elites, and even some raid bosses lack standardized `MechanicImmuneMask` flags in the database, allowing players to trivialize encounters via stuns, kiting, disarms, or hard crowd control.
-2. Many Vanilla creatures (such as Blackrock/Molten Core Fire Elementals, Ragnaros, Old Onyxia, or Nature/Frost/Shadow-immune mobs) have **hardcoded innate elemental school immunities** that completely lock out specific caster specs (Fire Mage, Frost Mage, Destruction Warlock, Elemental Shaman, etc.).
+When running legacy encounters on WotLK or scaled level 80 servers, two opposite issues occur:
+1. In Classic/Vanilla (`expansion == 0`), many dungeon bosses, rare elites, and even some raid bosses lack standardized `MechanicImmuneMask` flags in the database, allowing players to trivialize encounters via stuns, kiting, disarms, or hard crowd control.
+2. Across both **Vanilla (`expansion == 0`)** and **The Burning Crusade (`expansion == 1`)**, many creatures (such as Blackrock/Molten Core Fire Elementals, Ragnaros, Onyxia, Outland Elementals, Al'ar, The Curator, Supremus, and boss-summoned elemental adds) have **hardcoded innate elemental school immunities** that completely lock out specific caster specs (Fire Mage, Frost Mage, Destruction Warlock, Elemental Shaman, etc.).
 
-This system automatically upgrades **Vanilla Dungeon Bosses, Raid Bosses, World Bosses, Rare Elites (`rank == 2`), and custom `ForceBossCreatures`** to TBC/WotLK boss immunity standards (ignoring normal/elite trash adds, friendly NPCs, player pets, and triggers), and optionally **neutralizes natural elemental school immunities** on Vanilla creatures while keeping buff/aura immunities intact:
+This system automatically upgrades **Vanilla Dungeon Bosses, Raid Bosses, World Bosses, Rare Elites (`rank == 2`), and custom `ForceBossCreatures`** to TBC/WotLK boss immunity standards (ignoring normal/elite trash adds, friendly NPCs, player pets, and triggers), and independently **neutralizes natural elemental school immunities on Vanilla and TBC creatures** (including boss-summoned adds) while keeping buff/aura immunities and player pets/guardians/totems untouched:
 
 | Category Toggle | Behavior / Affected Mechanics |
 | :--- | :--- |
@@ -131,11 +131,12 @@ This system automatically upgrades **Vanilla Dungeon Bosses, Raid Bosses, World 
 | **`Vanilla.CrowdControl`** | Blocks all Hard Crowd Control (*Polymorph*, *Hex*, *Fear*, *Charm/Mind Control*, *Sleep*, *Banish*, *Cyclone*, *Shackle Undead*, *Turn Evil*, *Sap*, *Gouge*, *Repentance*, *Blind*, *Horror/Death Coil*, *Freeze*). |
 | **`Vanilla.Movement`** | Blocks all Root, Snare, and Kiting mechanics (*Frost Nova*, *Entangling Roots*, *Movement Speed Slows*, *Chains of Ice*, *Death Grip*, and *Knockbacks* like *Typhoon*/*Thunderstorm*). **Does NOT block tank melee attack-speed debuffs** (*Thunder Clap*, *Icy Touch*, *Infected Wounds*). |
 | **`Vanilla.Disarm`** | Blocks all Main-Hand, Off-Hand, and Ranged/Shield Disarms (*Warrior Disarm*, *Rogue Dismantle*, *Psychic Horror Disarm*, *Chimera Shot - Scorpid*). |
-| **`Vanilla.RemoveElementalImmunities`** | Strips **innate/natural** elemental school immunities on Vanilla (`expansion == 0`) creatures (e.g., Fire Elementals in Blackrock/Molten Core, Ragnaros, Onyxia) so caster specs are no longer locked out. **Strictly preserves buff and aura-based immunities** (phase shields, *Chromaggus* Shimmer, *Divine Shield*, etc.). |
-| **`RemoveElementalImmunities.AffectNonBosses`** | When set to `1` (default), also strips natural elemental immunities from regular Vanilla trash and elites (not just bosses). Set to `0` for bosses only. |
-| **`RemoveElementalImmunities.SchoolMask`** | Bitmask of spell schools to neutralize (`1` = Physical, `2` = Holy, `4` = Fire, `8` = Nature, `16` = Frost, `32` = Shadow, `64` = Arcane). Default `126` (`2+4+8+16+32+64`) covers all magic/elemental schools while leaving Physical immunity untouched. |
+| **`Vanilla.RemoveElementalImmunities`** | Strips **innate/natural** elemental school immunities on **Vanilla (`expansion == 0`)** creatures (e.g., Blackrock/Molten Core Fire Elementals, Ragnaros, Onyxia) so caster specs are no longer locked out. **Strictly preserves buff and aura-based immunities** (phase shields, *Chromaggus* Shimmer, *Divine Shield*, etc.). |
+| **`TBC.RemoveElementalImmunities`** | Strips **innate/natural** elemental school immunities on **TBC (`expansion == 1`)** creatures (e.g., Outland Elementals, Karazhan / SSC / Tempest Keep / Black Temple mobs, boss-summoned elemental adds, and bosses such as *Al'ar* or *The Curator*). **Strictly preserves buff and aura-based immunities**. |
+| **`Vanilla` / `TBC.RemoveElementalImmunities.AffectNonBosses`** | Configured independently per expansion. When set to `1` (default), also strips natural elemental immunities from regular trash, elites, and boss-summoned adds (not just bosses). Set to `0` for bosses only. |
+| **`Vanilla` / `TBC.RemoveElementalImmunities.SchoolMask`** | Configured independently per expansion. Bitmask of spell schools to neutralize (`1` = Physical, `2` = Holy, `4` = Fire, `8` = Nature, `16` = Frost, `32` = Shadow, `64` = Arcane). Default `126` (`2+4+8+16+32+64`) covers all magic/elemental schools while leaving Physical immunity untouched. |
 
-- **Pre-Configured Encounter Exclusions:** Includes out-of-the-box exclusion lists (`ExcludedCreatures`, `ExcludedStunCreatures`, `ExcludedSilenceInterruptCreatures`, `ExcludedCrowdControlCreatures`, `ExcludedMovementCreatures`, `ExcludedDisarmCreatures`, `ExcludedElementalImmunityCreatures`) for Vanilla encounters whose official strategies rely on kicking heals/lethal casts, stunning, freezing, kiting, disarming, or intentional magic immunity (such as *Kel'Thuzad*, *Prophet Skeram*, *Princess Yauj*, *Viscidus*, *Emperor Vek'nilash*, *Ossirian*, *High Inquisitor Whitemane*, *Princess Moira*, *Gluth*, *Herod*, *General Drakkisath*, etc.).
+- **Pre-Configured Encounter Exclusions:** Includes out-of-the-box exclusion lists (`ExcludedCreatures`, `ExcludedStunCreatures`, `ExcludedSilenceInterruptCreatures`, `ExcludedCrowdControlCreatures`, `ExcludedMovementCreatures`, `ExcludedDisarmCreatures`, `ExcludedElementalImmunityCreatures`) for encounters whose official strategies rely on kicking heals/lethal casts, stunning, freezing, kiting, disarming, or intentional magic immunity (such as *Kel'Thuzad*, *Prophet Skeram*, *Princess Yauj*, *Viscidus*, *Emperor Vek'nilash*, *Ossirian*, *High Inquisitor Whitemane*, *Princess Moira*, *Gluth*, *Herod*, *General Drakkisath*, etc.). `ExcludedElementalImmunityCreatures` applies to both Vanilla and TBC creatures.
 
 </details>
 
@@ -191,9 +192,9 @@ Replaces listed creatures' native C++ or SmartAI scripts in memory with a clean 
 ## ⚙️ Configuration Example
 
 <details>
-<summary><strong>Click to view full configuration example (Ragefire Chasm, Vanilla Immunities & RP Boss Overhaul)</strong></summary>
+<summary><strong>Click to view full configuration example (Ragefire Chasm, Vanilla/TBC Immunities & RP Boss Overhaul)</strong></summary>
 
-Below is an example combining **Ragefire Chasm** boss enhancements, **Vanilla Boss Immunities**, and an **RP Boss Overhaul** (re-imagining Entry `11520` as *Mannoroth the Destructor* with custom spells and blocked native AI):
+Below is an example combining **Ragefire Chasm** boss enhancements, **Vanilla Boss Immunities & Vanilla/TBC Elemental Neutralization**, and an **RP Boss Overhaul** (re-imagining Entry `11520` as *Mannoroth the Destructor* with custom spells and blocked native AI):
 
 ```ini
 [worldserver]
@@ -233,7 +234,7 @@ EpicBosses.Spells = "11517 16727 12000 100.0 0 18 1, 11518 20741 10000 100.0 0 5
 EpicBosses.AggroReset.Enable = 1
 EpicBosses.AggroReset = "11520 20000 100.0 1 15"
 
-# 9. Vanilla Boss Immunities (TBC / WotLK Standardization) & Elemental Immunity Neutralization
+# 9. Vanilla Boss Immunities & Vanilla/TBC Elemental Immunity Neutralization
 EpicBosses.Immunities.Enable = 1
 EpicBosses.Immunities.Vanilla.Stun = 1
 EpicBosses.Immunities.Vanilla.SilenceInterrupt = 1
@@ -243,6 +244,9 @@ EpicBosses.Immunities.Vanilla.Disarm = 1
 EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 1
 EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.AffectNonBosses = 1
 EpicBosses.Immunities.Vanilla.RemoveElementalImmunities.SchoolMask = 126
+EpicBosses.Immunities.TBC.RemoveElementalImmunities = 1
+EpicBosses.Immunities.TBC.RemoveElementalImmunities.AffectNonBosses = 1
+EpicBosses.Immunities.TBC.RemoveElementalImmunities.SchoolMask = 126
 EpicBosses.Immunities.ForceBossCreatures = "7023,7274,7359,7603,7604,7605,7606,7607,7608,7797,13233,13596,9025,9026,9031,9041,9042,9056,9033,11143,17307,17536"
 EpicBosses.Immunities.ExcludedCreatures = "15543,3673,3669,3670,3671"
 EpicBosses.Immunities.ExcludedStunCreatures = "10440,1853,15516"
@@ -281,7 +285,7 @@ EpicBosses.BlockNativeAI = "11520"
 You can disable the entire module, toggle individual systems, or adjust RP overrides and immunity exclusions at any time without restarting the server:
 
 1. Open `mod_epic_bosses.conf` inside your server's `configs/modules/` directory.
-2. Set `EpicBosses.Enable = 0` to turn off the entire module, or disable any specific toggle (e.g., `EpicBosses.Spells.Enable = 0`, `EpicBosses.Appearance.Enable = 0`, `EpicBosses.BlockNativeAI.Enable = 0`, or `EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 0`).
+2. Set `EpicBosses.Enable = 0` to turn off the entire module, or disable any specific toggle (e.g., `EpicBosses.Spells.Enable = 0`, `EpicBosses.Appearance.Enable = 0`, `EpicBosses.BlockNativeAI.Enable = 0`, `EpicBosses.Immunities.Vanilla.RemoveElementalImmunities = 0`, or `EpicBosses.Immunities.TBC.RemoveElementalImmunities = 0`).
 3. In-game, run the GM command:
    ```text
    .reload config
@@ -289,7 +293,7 @@ You can disable the entire module, toggle individual systems, or adjust RP overr
 4. **Immediate Effect:**
    - **Combat Timers (`Spells`, `Transmog`, `AggroReset`):** Check config state every second and stop or update immediately.
    - **RP Overrides (`Appearance`, `Rename`, `CreatureType`, `BlockNativeAI`):** Already-tracked creatures sync or cleanly revert their model, scale, weapons, name/title, client query cache, RAM `CreatureType`, and native AI (once out of combat) within 1 second. If you add a brand-new `EntryID` to a creature that was already spawned, target it and run `.respawn` (or engage it once) to attach live tracking.
-   - **Immunities & Elemental Neutralization:** Automatically re-evaluated on spawn (`OnCreatureAddWorld`) and on combat pull (`OnUnitEnterCombat`), preserving or restoring native database immunities.
+   - **Immunities & Elemental Neutralization:** Automatically re-evaluated on spawn (`OnCreatureAddWorld`) and on combat pull (`OnUnitEnterCombat`), preserving or restoring native database immunities for both Vanilla and TBC creatures.
    - If an already-spawned boss still displays a spawn cosmetic aura after disabling `Auras`, targeting it and typing `.respawn` resets its visual state back to normal.
 
 </details>
