@@ -1,6 +1,6 @@
 # mod-epic-bosses (AzerothCore 3.3.5a)
 
-![mod-epic-bosses](https://raw.githubusercontent.com/mama128/mod-epic-bosses/main/Banner.png)
+![mod-epic-bosses](https://raw.githubusercontent.com/mama128/mod-epic-bosses/main/banner.png)
 
 **`mod-epic-bosses`** is a C++ module for **AzerothCore 3.3.5a (Wrath of the Lich King)** designed to enhance immersion ("Game Feel"), combat encounters, and custom RP boss creation.
 
