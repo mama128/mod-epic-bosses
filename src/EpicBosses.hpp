@@ -11,6 +11,8 @@
 #include "Creature.h"
 #include "Player.h"
 #include "Chat.h"
+#include "ChatCommand.h"
+#include "Optional.h"
 #include <map>
 #include <vector>
 #include <string>
@@ -85,6 +87,11 @@ public:
     Epic_Bosses_UnitScript() : UnitScript("Epic_Bosses_UnitScript") { }
 
     void OnUnitEnterCombat(Unit* unit, Unit* victim) override;
+    void OnUnitDeath(Unit* unit, Unit* killer) override;
+    void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override;
+    void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo) override;
+    void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* spellInfo) override;
+    void ModifyHealReceived(Unit* target, Unit* healer, uint32& addhealth, SpellInfo const* spellInfo) override;
 };
 
 class Epic_Bosses_PlayerScript : public PlayerScript
@@ -93,7 +100,35 @@ public:
     Epic_Bosses_PlayerScript() : PlayerScript("Epic_Bosses_PlayerScript") { }
 
     void OnPlayerLogin(Player* player) override;
+    void OnPlayerLogout(Player* player) override;
     void OnPlayerMapChanged(Player* player) override;
+};
+
+class epic_bosses_commandscript : public CommandScript
+{
+public:
+    epic_bosses_commandscript() : CommandScript("epic_bosses_commandscript") { }
+
+    Acore::ChatCommands::ChatCommandTable GetCommands() const override;
+
+    static bool HandleInfoCommand(ChatHandler* handler);
+    static bool HandleStatusCommand(ChatHandler* handler);
+    static bool HandleSyncCommand(ChatHandler* handler, Optional<std::string> subArg);
+    static bool HandleToggleCommand(ChatHandler* handler);
+    static bool HandleSetCommand(ChatHandler* handler, Optional<std::string> keyArg, Optional<std::string> valArg);
+
+    static bool HandleAffixListCommand(ChatHandler* handler);
+    static bool HandleAffixSetCommand(ChatHandler* handler, Optional<Acore::ChatCommands::Tail> listArg);
+    static bool HandleAffixToggleCommand(ChatHandler* handler, Optional<std::string> affixArg);
+    static bool HandleAffixRerollCommand(ChatHandler* handler, Optional<uint32> countArg);
+    static bool HandleAffixClearCommand(ChatHandler* handler);
+
+    static bool HandleTargetAuraCommand(ChatHandler* handler, Optional<uint32> spellIdArg);
+    static bool HandleTargetAppearanceCommand(ChatHandler* handler, Optional<std::string> modelArg, Optional<float> scaleArg);
+    static bool HandleTargetRenameCommand(ChatHandler* handler, Optional<Acore::ChatCommands::Tail> textArg);
+    static bool HandleTargetTypeCommand(ChatHandler* handler, Optional<uint32> typeIdArg);
+    static bool HandleTargetBlockAICommand(ChatHandler* handler, Optional<std::string> stateArg);
+    static bool HandleTargetClearCommand(ChatHandler* handler);
 };
 
 void AddSC_mod_epic_bosses();

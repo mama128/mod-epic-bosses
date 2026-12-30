@@ -378,3 +378,70 @@ EpicBosses.CreatureType = ""
 # EpicBosses.BlockNativeAI = "11520"
 EpicBosses.BlockNativeAI.Enable = 1
 EpicBosses.BlockNativeAI = ""
+
+# ==============================================================================
+# 14. COMPANION CLIENT ADDON SYNC (EPICBOSSESUI)
+# ==============================================================================
+# Enables silent CHAT_MSG_ADDON synchronization (prefix "EBS") for the optional
+# EpicBossesUI companion client addon.
+# Strictly targets subscribed human players ('.epicbosses sync');
+# zero packets are sent to Playerbots.
+EpicBosses.AddonSync = 1
+
+# ==============================================================================
+# 15. DUNGEON & RAID AFFIXES (RAM-ONLY, ZERO SQL / ZERO MPQ, PLAYERBOT-SAFE)
+# ==============================================================================
+# Adds dynamic Mythic+-inspired combat affixes to Dungeons, Raids, and optionally
+# Overworld zones. Uses damage/reduction hooks instead of modifying MaxHealth,
+# ensuring 100% compatibility with mod-global-scaling.
+# All parameters below can also be toggled and tuned live in RAM via
+# `.epicbosses set`, `.epicbosses affix`, or the EpicBossesUI addon (`/eboss`).
+#
+# Available Affixes (Pool / FixedList):
+#   fortified  - Non-boss enemies deal +DmgPct% damage & take -RedPct% damage
+#   tyrannical - Bosses deal +DmgPct% damage & take -RedPct% damage
+#   raging     - Enemies below HpPct% HP enrage and deal +DmgPct% damage
+#   bolstering - Non-boss deaths empower nearby allies (+DmgPct% / -RedPct% per stack)
+#   vampiric   - Enemies heal for HealPct% of damage dealt (capped at CapPct% MaxHP/hit)
+#   necrotic   - Enemy melee stacks -PctPerStack% healing received on targets (MaxStacks, DurationSec)
+#   sanguine   - Non-boss deaths pulse blood within Radius yd (heals foes & splashes players)
+#   volcanic   - Periodically erupts Fire under a random in-combat player (prefers ranged)
+#
+# RotationMode:
+#   0 = Fixed (always uses FixedList)
+#   1 = Per-Instance (rolls Count random affixes per InstanceId, cached until reset/reroll)
+#   2 = Daily (deterministic daily rotation)
+#   3 = Weekly (deterministic weekly rotation)
+#
+EpicBosses.Affixes.Enable = 0
+EpicBosses.Affixes.AffectDungeons = 1
+EpicBosses.Affixes.AffectRaids = 1
+EpicBosses.Affixes.AffectOverworld = 0
+EpicBosses.Affixes.RotationMode = 1
+EpicBosses.Affixes.Count = 2
+EpicBosses.Affixes.AnnounceOnEnter = 1
+EpicBosses.Affixes.Pool = "all"
+EpicBosses.Affixes.FixedList = "fortified,raging"
+EpicBosses.Affixes.ExcludedMaps = ""
+
+# --- Affix Tuning Parameters ---
+EpicBosses.Affixes.Fortified.DmgPct = 20
+EpicBosses.Affixes.Fortified.RedPct = 15
+EpicBosses.Affixes.Tyrannical.DmgPct = 20
+EpicBosses.Affixes.Tyrannical.RedPct = 20
+EpicBosses.Affixes.Raging.HpPct = 30
+EpicBosses.Affixes.Raging.DmgPct = 35
+EpicBosses.Affixes.Bolstering.Radius = 30
+EpicBosses.Affixes.Bolstering.DmgPct = 12
+EpicBosses.Affixes.Bolstering.RedPct = 8
+EpicBosses.Affixes.Bolstering.MaxStacks = 5
+EpicBosses.Affixes.Vampiric.HealPct = 25
+EpicBosses.Affixes.Vampiric.CapPct = 5
+EpicBosses.Affixes.Necrotic.PctPerStack = 3
+EpicBosses.Affixes.Necrotic.MaxStacks = 15
+EpicBosses.Affixes.Necrotic.DurationSec = 8
+EpicBosses.Affixes.Sanguine.Radius = 10
+EpicBosses.Affixes.Sanguine.HealPct = 10
+EpicBosses.Affixes.Sanguine.DmgPct = 6
+EpicBosses.Affixes.Volcanic.IntervalSec = 10
+EpicBosses.Affixes.Volcanic.DmgPct = 10

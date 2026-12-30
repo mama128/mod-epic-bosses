@@ -1,0 +1,8 @@
+## Interface: 30300
+## Title: Epic Bosses UI
+## Notes: Companion UI for mod-epic-bosses: Dungeon/Raid Affixes control & live RAM tuning, subsystem & Vanilla/TBC immunity toggles, real-time Target Inspector & live RP editor, Floating HUD, tooltips, and affix entry banners.
+## Author: mama128
+## Version: 2.0.0
+## SavedVariables: EpicBossesUIDB
+
+EpicBossesUI.lua

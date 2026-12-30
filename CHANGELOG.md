@@ -4,6 +4,43 @@ All notable changes to **`mod-epic-bosses`** are documented in this file.
 
 ---
 
+## [v2.0.0] - 2026-12-30 — Dungeon & Raid Affixes, Live RAM Control & Companion Addon (`EpicBossesUI`)
+
+### Added
+- **Dungeon & Raid Affixes Engine (`EpicBosses.Affixes.*` — RAM-Only, Zero SQL/MPQ, Playerbot-Safe):**
+  - 8 Mythic+-inspired combat affixes designed for full compatibility with `mod-global-scaling` (uses damage-taken reduction hooks instead of altering `MaxHealth`):
+    - **`Fortified`** (non-bosses: `+DmgPct%` outgoing damage, `-RedPct%` incoming damage)
+    - **`Tyrannical`** (bosses: `+DmgPct%` outgoing damage, `-RedPct%` incoming damage)
+    - **`Raging`** (all enemies below `HpPct%` HP roar and deal `+DmgPct%` damage)
+    - **`Bolstering`** (non-boss deaths empower nearby in-combat non-boss allies within `Radius` yd with stackable `+DmgPct%` / `-RedPct%`, up to `MaxStacks`)
+    - **`Vampiric`** (enemies heal for `HealPct%` of melee/spell damage dealt, capped at `CapPct%` Max HP per hit)
+    - **`Necrotic`** (enemy melee stacks `-PctPerStack%` healing received on players/pets up to `MaxStacks` for `DurationSec`, synced live to `EpicBossesUI`)
+    - **`Sanguine`** (non-boss deaths pulse blood within `Radius` yd: heals nearby in-combat foes for `HealPct%` Max HP and splashes nearby players for `DmgPct%` Max HP Shadow damage)
+    - **`Volcanic`** (periodically erupts Fire under an in-combat player every `IntervalSec`, preferring ranged players `> 8 yd` from their attacker, for `DmgPct%` Max HP Fire damage)
+  - 4 rotation modes (`0` = Fixed, `1` = Per-Instance [default], `2` = Daily, `3` = Weekly), configurable pool, count (`1`–`4`), per-map exclusions (`ExcludedMaps`), optional Overworld toggle (`AffectOverworld = 0` by default), and automatic Battleground/Arena exclusion.
+  - Chat entry announcement on Dungeon/Raid entrance (`AnnounceOnEnter = 1`).
+- **Companion WoW 3.3.5a Client Addon (`addons/EpicBossesUI/`):**
+  - **5-Tab Control Panel (`/eboss` or `/epicbosses`):**
+    - **Affixes:** Live zone/instance affix status, 8 interactive toggle buttons with dynamic formula tooltips, `Reroll` / `Set None` / `Reset Rot.`, and live scope/rotation controls (`Affixes ON/OFF`, `Rotation Mode`, `Count`, `Dun`, `Raid`, `OW`, `Announce`).
+    - **Tuning (`/eboss tuning`):** Live RAM-only numeric editors for all 20 affix parameters + 1-click **Restore `.conf`**.
+    - **Systems (`/eboss systems`):** 1-click toggles for all 12 immersion/RP subsystems, all Vanilla CC immunities, and Vanilla/TBC Elemental Immunity stripping (`ON/OFF`, `AffectNonBosses`, custom `SchoolMask` + `126` / `127` presets).
+    - **Target & Live RP Editor (`/eboss target`):** Real-time creature inspector (Entry/DiffEntry, Expansion, Boss flag, Type, Scale, Applied CC Immunities, Stripped Elemental Schools, Active Features, live *Raging* / *Bolstering* status) paired with live RAM RP editing (`Aura`, `Appearance + Scale`, `Rename Name|Title`, `CreatureType`, `BlockNativeAI`, `Clear All`).
+    - **Options:** Individual display/alert toggles, `/eboss demo` preview, and window position reset.
+  - **Movable Floating Affix & Boss HUD (`/eboss hud`) & Draggable Minimap Button (`165°` default):** Compact live overlay with real-time **Necrotic** stack/timer readout, quick `Panel` / `Reroll` / `No Affix` buttons, and right-click quick action menu.
+  - **Instance Affix Entry Banners, Combat Alerts, Creature Tooltips (`[EB]`) & Native Blizzard `Interface → AddOns → Epic Bosses` Panel.**
+- **In-Game Command Suite (`.epicbosses` — `epic_bosses_commandscript`):**
+  - Player commands: `.epicbosses info`, `.epicbosses status`, `.epicbosses affix list`, `.epicbosses sync [target]`.
+  - Admin commands: `.epicbosses toggle`, `.epicbosses set <key> [value]` (51 live RAM-only config keys), `.epicbosses affix <set|toggle|reroll|clear>`, and `.epicbosses target <aura|appearance|rename|type|blockai|clear>`.
+- **Silent Addon Sync Protocol (`CHAT_MSG_ADDON`, prefix `EBS`, `EpicBosses.AddonSync = 1`):**
+  - Strictly targets subscribed human players with **zero packets sent to Playerbots** and pushes real-time updates on `.reload config`, `.epicbosses` commands, map changes, target inspection, and combat affix events (`NEC`, `EVENT`).
+
+### Upgrading from v1.x
+- Pull the updated `src/EpicBosses.hpp` and `src/EpicBosses.cpp` and recompile `worldserver`.
+- Copy sections `14` (`EpicBosses.AddonSync`) and `15` (`EpicBosses.Affixes.*`) from `conf/mod_epic_bosses.conf.dist` into your active `configs/modules/mod_epic_bosses.conf` (affixes default to `0` if omitted).
+- Copy `addons/EpicBossesUI/` into `<WoW_3.3.5a>/Interface/AddOns/EpicBossesUI/` and enable **Epic Bosses UI** on the character select screen.
+
+---
+
 ## [v1.2.0] — TBC Elemental Immunity Neutralization & Full Innate Immunity Engine
 
 ### Added

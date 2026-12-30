@@ -1,0 +1,89 @@
+================================================================================
+              WOTLK 3.3.5a BOSS SPELLS & EMOTES REFERENCE GUIDE
+                         For use with mod-epic-bosses
+================================================================================
+
+config format reminder for EpicBosses.Spells:
+"CreatureID SpellID IntervalMs HealthPct TargetType EmoteID Triggered"
+
+* TargetType : 0 = Current Victim (Tank), 1 = Self (Buffs/AoE), 2 = Random Player
+* Triggered  : 0 = Normal cast (uses cast bar), 1 = Instant cast (use with EmoteID)
+
+================================================================================
+1. UNIVERSAL EMOTE ANIMATION IDs (Emotes.dbc)
+================================================================================
+Use these in the `EmoteID` slot of `EpicBosses.Spells` or `EpicBosses.AggroReset`:
+
+* 0   : Default (Lets Spell.dbc handle the animation automatically with fallbacks)
+* 15  : EMOTE_ONESHOT_ROAR (Battle roar - works on almost all beasts, dragons, humanoids)
+* 16  : EMOTE_ONESHOT_ATTACKUNARMED (Basic claw/bite/punch lunge - works on 99% of models)
+* 17  : EMOTE_ONESHOT_ATTACK1H (1-Handed weapon swing)
+* 18  : EMOTE_ONESHOT_ATTACK2HTIGHT (Heavy 2-Handed overhead slam - great for golems/giants)
+* 21  : EMOTE_ONESHOT_WOUNDCRITICAL (Flinch/recoil - works on all models)
+* 35  : EMOTE_ONESHOT_PARRYUNARMED (Defensive block stance)
+* 37  : EMOTE_ONESHOT_SPECIALATTACK1H (Special spinning/heavy melee strike)
+* 53  : EMOTE_ONESHOT_SPELL_CAST_DIRECTED (Point arms forward to cast projectile)
+* 54  : EMOTE_ONESHOT_SPELL_CAST_OMNI (Raise arms into the air for AoE/buff)
+* 64  : EMOTE_ONESHOT_STOMP (Ground stomp - works on Tauren, Giants, Dragonkin, Golems)
+* 254 : EMOTE_ONESHOT_LIFTOFF (Jump / Wing flap takeoff)
+* 402 : EMOTE_ONESHOT_DRAGONSPIT (Dragon/Beast breath animation)
+
+================================================================================
+2. CHARGES, LEAPS & GAP CLOSERS (Best with TargetType = 2 [Random Player])
+================================================================================
+SpellID | Name                 | Description / Effect                     | Rec. EmoteID
+--------|----------------------|------------------------------------------|-------------
+27577   | Charge               | Rush target, deals physical + knockback  | 0
+22911   | Charge (Berserker)   | Fast charge + 2 sec stun on target       | 0
+38907   | Berserker Charge     | Charge a random player + heavy hit       | 0
+60895   | Leap (Savage)        | Jumps through the air to target          | 254 or 0
+36981   | Swoop                | Knockback + damage (great for birds)     | 254
+
+================================================================================
+3. MELEE CLEAVES, WHIRLWINDS & SLAMS (Best with TargetType = 0 or 1)
+================================================================================
+SpellID | Name                 | Description / Effect                     | Rec. EmoteID
+--------|----------------------|------------------------------------------|-------------
+15589   | Whirlwind            | Instant AoE melee spin (8 yd radius)     | 37 or 0
+33238   | Whirlwind (Channeled)| 6-second spinning AoE bleed/damage       | 0 (Triggered=0)
+16727   | War Stomp            | AoE physical damage + 3 sec stun         | 18 or 64
+15496   | Cleave               | Strikes tank + up to 2 nearby targets    | 18
+19134   | Frightening Shout    | AoE Fear to nearby players (6 sec)       | 15
+26029   | Dark Glare / Smash   | Heavy frontal cone damage                | 18
+35054   | Knockdown            | Knocks tank down for 2 sec + damage      | 16
+
+================================================================================
+4. ELEMENTAL NOVAS & AOE VOLLEYS (Best with TargetType = 0 or 1)
+================================================================================
+SpellID | Name                 | Description / Effect                     | Rec. EmoteID
+--------|----------------------|------------------------------------------|-------------
+20741   | Shadow Bolt Volley   | Launches Shadow Bolts at nearby players  | 54
+29293   | Poison Bolt Volley   | AoE Nature damage + Poison DoT           | 53 or 54
+23462   | Fire Nova            | Instant ring of fire expanding outward   | 54
+15532   | Frost Nova           | Freezes all nearby players in place      | 54
+28478   | Chain Lightning      | Strikes target and jumps to nearby foes  | 53
+38836   | Cone of Fire         | Frontal dragon/demon fire breath         | 15 or 402
+30129   | Charred Earth        | Leaves a burning fire patch on target    | 53
+
+================================================================================
+5. ENRAGES, SHIELDS & PHASE BUFFS (Best with IntervalMs = 0, TargetType = 1)
+================================================================================
+SpellID | Name                 | Description / Effect                     | Rec. EmoteID
+--------|----------------------|------------------------------------------|-------------
+8599    | Enrage               | +30% Attack Speed, +Physical Damage      | 15
+28131   | Frenzy (Red Glow)    | Huge model scale increase + 50% Haste    | 15
+47008   | Berserk              | +150% Damage, +50% Attack Speed (Hard)   | 15
+33902   | Bloodlust (Boss)     | +30% Haste and grows larger              | 15
+25771   | Bone Shield          | Wraps boss in swirling bones (reduces dmg)| 54
+12544   | Frost Armor          | Slows attackers who hit the boss         | 54
+
+================================================================================
+6. DEBUFFS & CROWD CONTROL (Best with TargetType = 2 [Random Player])
+================================================================================
+SpellID | Name                 | Description / Effect                     | Rec. EmoteID
+--------|----------------------|------------------------------------------|-------------
+16867   | Curse of Tongues     | Slows player casting speed by 60%        | 53
+17172   | Hex (Frog)           | Turns a random player into a frog (5s)   | 53
+24213   | Silence              | Silences nearby casters for 5 sec        | 54
+14515   | Dominate Mind        | Mind Controls a random player briefly    | 53
+31258   | Web Wrap / Entangle  | Roots a random player in webs/vines      | 53

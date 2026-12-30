@@ -10,9 +10,12 @@
 #include "Map.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
+#include "Cell.h"
+#include "CellImpl.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "ObjectMgr.h"
+#include "ObjectAccessor.h"
 #include "Random.h"
 #include "SpellDefines.h"
 #include "SpellInfo.h"
@@ -33,6 +36,10 @@
 #include <limits>
 #include <type_traits>
 #include <cmath>
+#include <cctype>
+#include <ctime>
+#include <chrono>
+#include <iomanip>
 #include <functional>
 
 namespace
@@ -283,6 +290,77 @@ namespace EpicBossConfig
     std::unordered_set<uint32> QueryModifiedEntries;
     std::unordered_set<uint32> AllTouchedEntries;
     std::unordered_map<uint64, std::unordered_map<uint32, uint64>> PlayerSentQueryRevision;
+
+    //==============================================================================================
+    // Dungeon & Raid Affixes + Companion Addon Sync (Prefix "EBS", Zero Packets to Playerbots)
+    //==============================================================================================
+
+    enum EpicAffixBit : uint8
+    {
+        AFFIX_NONE       = 0,
+        AFFIX_FORTIFIED  = 1 << 0, // 1
+        AFFIX_TYRANNICAL = 1 << 1, // 2
+        AFFIX_RAGING     = 1 << 2, // 4
+        AFFIX_BOLSTERING = 1 << 3, // 8
+        AFFIX_VAMPIRIC   = 1 << 4, // 16
+        AFFIX_NECROTIC   = 1 << 5, // 32
+        AFFIX_SANGUINE   = 1 << 6, // 64
+        AFFIX_VOLCANIC   = 1 << 7  // 128
+    };
+
+    struct NecroticState
+    {
+        uint8 Stacks = 0;
+        uint64 ExpireMs = 0;
+    };
+
+    constexpr char const* ADDON_PREFIX = "EBS";
+    bool AddonSync = true;
+    std::mutex AddonMutex;
+    std::unordered_map<uint64, ObjectGuid> AddonSubscribers;
+
+    // Affixes configuration (protected by ConfigMutex)
+    bool AffixesEnable = false;
+    bool AffixAffectDungeons = true;
+    bool AffixAffectRaids = true;
+    bool AffixAffectOverworld = false;
+    uint32 AffixRotationMode = 1; // 0 = Fixed, 1 = Per-Instance, 2 = Daily, 3 = Weekly
+    uint32 AffixCount = 2;
+    bool AffixAnnounceOnEnter = true;
+    uint8 AffixPoolMask = 0xFF;
+    uint8 AffixFixedMask = AFFIX_FORTIFIED | AFFIX_RAGING;
+    std::set<uint32> AffixExcludedMaps;
+
+    // Affix tuning values (protected by ConfigMutex)
+    uint32 AffixFortifiedDmgPct = 20;
+    uint32 AffixFortifiedRedPct = 15;
+    uint32 AffixTyrannicalDmgPct = 20;
+    uint32 AffixTyrannicalRedPct = 20;
+    uint32 AffixRagingHpPct = 30;
+    uint32 AffixRagingDmgPct = 35;
+    uint32 AffixBolsteringRadius = 30;
+    uint32 AffixBolsteringDmgPct = 12;
+    uint32 AffixBolsteringRedPct = 8;
+    uint32 AffixBolsteringMaxStacks = 5;
+    uint32 AffixVampiricHealPct = 25;
+    uint32 AffixVampiricCapPct = 5;
+    uint32 AffixNecroticPctPerStack = 3;
+    uint32 AffixNecroticMaxStacks = 15;
+    uint32 AffixNecroticDurationSec = 8;
+    uint32 AffixSanguineRadius = 10;
+    uint32 AffixSanguineHealPct = 10;
+    uint32 AffixSanguineDmgPct = 6;
+    uint32 AffixVolcanicIntervalSec = 10;
+    uint32 AffixVolcanicDmgPct = 10;
+
+    // Affix runtime state (leaf lock, NEVER nested with ConfigMutex)
+    std::mutex AffixRuntimeMutex;
+    std::unordered_map<uint32, uint8> InstanceAffixOverrides;
+    std::unordered_map<uint32, uint8> InstanceAffixRolled;
+    std::unordered_map<uint32, uint64> InstanceVolcanicNextMs;
+    std::unordered_map<uint64, uint8> CreatureBolsteringStacks;
+    std::unordered_set<uint64> CreatureRagingAnnounced;
+    std::unordered_map<uint64, NecroticState> PlayerNecroticStates;
 }
 
 template <typename T, typename = void>
@@ -2477,8 +2555,869 @@ static void AttachConfiguredCombatEvents(Creature* creature)
     }
 }
 
+//==================================================================================================
+// Dungeon & Raid Affixes Engine + Companion Addon Sync (Prefix "EBS", Zero Bot Packets)
+//==================================================================================================
+
+static uint64 GetSteadyNowMs()
+{
+    return static_cast<uint64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+static std::string ToLowerCopy(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+static bool IsLikelyBotPlayer(Player const* player)
+{
+    if (!player)
+        return true;
+    WorldSession* session = const_cast<WorldSession*>(player->GetSession());
+    if (!session)
+        return true;
+    std::string const& addr = session->GetRemoteAddress();
+    if (addr.empty() || addr == "0.0.0.0" || addr == "<none>" || addr == "none")
+        return true;
+    return false;
+}
+
+static void GetMapEnv(Map const* map, bool& isDungeon, bool& isRaid, bool& isBattleground)
+{
+    isDungeon = false;
+    isRaid = false;
+    isBattleground = false;
+    if (!map)
+        return;
+
+    if (map->IsBattlegroundOrArena())
+    {
+        isBattleground = true;
+        return;
+    }
+
+    uint32 mapId = map->GetId();
+    isRaid = map->IsRaid() && (mapId != 229);
+    isDungeon = !isRaid && (map->IsDungeon() || mapId == 229);
+}
+
+static uint8 ParseAffixNameToBit(std::string const& token)
+{
+    std::string k = ToLowerCopy(TrimString(token));
+    if (k == "fortified" || k == "fort" || k == "1")   return EpicBossConfig::AFFIX_FORTIFIED;
+    if (k == "tyrannical" || k == "tyr" || k == "2")   return EpicBossConfig::AFFIX_TYRANNICAL;
+    if (k == "raging" || k == "rage" || k == "3")      return EpicBossConfig::AFFIX_RAGING;
+    if (k == "bolstering" || k == "bolst" || k == "4") return EpicBossConfig::AFFIX_BOLSTERING;
+    if (k == "vampiric" || k == "vamp" || k == "5")    return EpicBossConfig::AFFIX_VAMPIRIC;
+    if (k == "necrotic" || k == "necr" || k == "6")    return EpicBossConfig::AFFIX_NECROTIC;
+    if (k == "sanguine" || k == "sang" || k == "7")    return EpicBossConfig::AFFIX_SANGUINE;
+    if (k == "volcanic" || k == "volc" || k == "8")    return EpicBossConfig::AFFIX_VOLCANIC;
+    return EpicBossConfig::AFFIX_NONE;
+}
+
+static uint8 ParseAffixListToMask(std::string const& str)
+{
+    std::string low = ToLowerCopy(TrimString(str));
+    if (low.empty() || low == "none" || low == "off" || low == "0")
+        return EpicBossConfig::AFFIX_NONE;
+    if (low == "all")
+        return 0xFF;
+
+    uint8 mask = 0;
+    std::stringstream ss(str);
+    std::string item;
+    while (std::getline(ss, item, ','))
+    {
+        std::stringstream ss2(item);
+        std::string sub;
+        while (ss2 >> sub)
+            mask |= ParseAffixNameToBit(sub);
+    }
+    return mask;
+}
+
+static std::string FormatAffixMaskNames(uint8 mask)
+{
+    if (mask == 0)
+        return "None";
+
+    static const std::pair<uint8, char const*> names[] = {
+        { EpicBossConfig::AFFIX_FORTIFIED,  "Fortified"  },
+        { EpicBossConfig::AFFIX_TYRANNICAL, "Tyrannical" },
+        { EpicBossConfig::AFFIX_RAGING,     "Raging"     },
+        { EpicBossConfig::AFFIX_BOLSTERING, "Bolstering" },
+        { EpicBossConfig::AFFIX_VAMPIRIC,   "Vampiric"   },
+        { EpicBossConfig::AFFIX_NECROTIC,   "Necrotic"   },
+        { EpicBossConfig::AFFIX_SANGUINE,   "Sanguine"   },
+        { EpicBossConfig::AFFIX_VOLCANIC,   "Volcanic"   },
+    };
+
+    std::string out;
+    for (auto const& kv : names)
+    {
+        if ((mask & kv.first) != 0)
+        {
+            if (!out.empty()) out += ", ";
+            out += kv.second;
+        }
+    }
+    return out.empty() ? "None" : out;
+}
+
+static uint8 RollAffixesFromPool(uint8 poolMask, uint32 count, uint64 seed)
+{
+    if (poolMask == 0 || count == 0)
+        return 0;
+
+    std::vector<uint8> bits;
+    for (uint8 i = 0; i < 8; ++i)
+    {
+        uint8 b = static_cast<uint8>(1u << i);
+        if ((poolMask & b) != 0)
+            bits.push_back(b);
+    }
+
+    if (bits.empty())
+        return 0;
+
+    auto nextRand = [&](uint32 maxExcl) -> uint32
+    {
+        if (maxExcl <= 1) return 0;
+        if (seed == 0)
+            return urand(0, maxExcl - 1);
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        uint64 r = seed * 2685821657736338717ULL;
+        return static_cast<uint32>(r % maxExcl);
+    };
+
+    for (size_t i = bits.size(); i > 1; --i)
+    {
+        size_t j = nextRand(static_cast<uint32>(i));
+        std::swap(bits[i - 1], bits[j]);
+    }
+
+    uint8 result = 0;
+    uint32 picked = 0;
+    for (uint8 b : bits)
+    {
+        if (picked >= count)
+            break;
+        if (b == EpicBossConfig::AFFIX_FORTIFIED && (result & EpicBossConfig::AFFIX_TYRANNICAL) != 0)
+            continue;
+        if (b == EpicBossConfig::AFFIX_TYRANNICAL && (result & EpicBossConfig::AFFIX_FORTIFIED) != 0)
+            continue;
+        result |= b;
+        ++picked;
+    }
+
+    if (picked < count)
+    {
+        for (uint8 b : bits)
+        {
+            if (picked >= count) break;
+            if ((result & b) == 0) { result |= b; ++picked; }
+        }
+    }
+
+    return result;
+}
+
+static uint8 ResolveMapAffixMask(
+    Map const* map,
+    bool& outActiveHere,
+    bool& outIsExcluded,
+    bool& outIsCustomOverride,
+    std::string& outSourceLabel)
+{
+    outActiveHere = false;
+    outIsExcluded = false;
+    outIsCustomOverride = false;
+    outSourceLabel = "None";
+
+    if (!map)
+        return 0;
+
+    bool isDun = false, isRaid = false, isBG = false;
+    GetMapEnv(map, isDun, isRaid, isBG);
+    if (isBG)
+        return 0;
+
+    uint32 mapId = map->GetId();
+    uint32 instId = map->GetInstanceId();
+
+    bool modOn = false, afxOn = false, affDun = true, affRaid = true, affOW = false;
+    uint32 rotMode = 1, afxCount = 2;
+    uint8 poolMask = 0xFF, fixedMask = 0;
+
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        modOn         = EpicBossConfig::Enable;
+        afxOn         = EpicBossConfig::AffixesEnable;
+        affDun        = EpicBossConfig::AffixAffectDungeons;
+        affRaid       = EpicBossConfig::AffixAffectRaids;
+        affOW         = EpicBossConfig::AffixAffectOverworld;
+        rotMode       = EpicBossConfig::AffixRotationMode;
+        afxCount      = EpicBossConfig::AffixCount;
+        poolMask      = EpicBossConfig::AffixPoolMask;
+        fixedMask     = EpicBossConfig::AffixFixedMask;
+        outIsExcluded = (EpicBossConfig::AffixExcludedMaps.count(mapId) > 0);
+    }
+
+    if (!modOn || !afxOn || outIsExcluded)
+        return 0;
+
+    bool isOW = !isDun && !isRaid;
+    if ((isDun && !affDun) || (isRaid && !affRaid) || (isOW && !affOW))
+        return 0;
+
+    outActiveHere = true;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        auto itOv = EpicBossConfig::InstanceAffixOverrides.find(instId);
+        if (itOv != EpicBossConfig::InstanceAffixOverrides.end())
+        {
+            outIsCustomOverride = true;
+            outSourceLabel = "Custom";
+            return itOv->second;
+        }
+    }
+
+    if (rotMode == 0)
+    {
+        outSourceLabel = "Fixed";
+        return fixedMask;
+    }
+    if (rotMode == 2)
+    {
+        uint64 daySeed = static_cast<uint64>(std::time(nullptr) / 86400) * 0x9E3779B97F4A7C15ULL + 1337ULL;
+        outSourceLabel = "Daily";
+        return RollAffixesFromPool(poolMask, afxCount, daySeed);
+    }
+    if (rotMode == 3)
+    {
+        uint64 weekSeed = static_cast<uint64>(std::time(nullptr) / 604800) * 0xBF58476D1CE4E5B9ULL + 7331ULL;
+        outSourceLabel = "Weekly";
+        return RollAffixesFromPool(poolMask, afxCount, weekSeed);
+    }
+
+    if (instId == 0)
+    {
+        if (fixedMask != 0)
+        {
+            outSourceLabel = "Fixed";
+            return fixedMask;
+        }
+        uint64 daySeed = static_cast<uint64>(std::time(nullptr) / 86400) * 0x9E3779B97F4A7C15ULL + 1337ULL;
+        outSourceLabel = "Daily";
+        return RollAffixesFromPool(poolMask, afxCount, daySeed);
+    }
+
+    outSourceLabel = "Per-Instance";
+    std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+    auto itRolled = EpicBossConfig::InstanceAffixRolled.find(instId);
+    if (itRolled != EpicBossConfig::InstanceAffixRolled.end())
+        return itRolled->second;
+
+    if (EpicBossConfig::InstanceAffixRolled.size() > 2000)
+        EpicBossConfig::InstanceAffixRolled.clear();
+
+    uint8 rolled = RollAffixesFromPool(poolMask, afxCount, 0);
+    EpicBossConfig::InstanceAffixRolled[instId] = rolled;
+    return rolled;
+}
+
+static bool IsCreatureBossForEpicBosses(Creature const* creature, CreatureTemplate const* cInfo)
+{
+    if (!creature || !cInfo)
+        return false;
+
+    uint32 masterEntry = creature->GetEntry();
+    uint32 tplEntry = cInfo->Entry;
+    bool isForced = false;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        isForced = (EpicBossConfig::ForceBossCreatures.count(masterEntry) > 0) ||
+                   (EpicBossConfig::ForceBossCreatures.count(tplEntry) > 0);
+    }
+
+    return isForced ||
+           creature->IsDungeonBoss() ||
+           ((cInfo->type_flags & 0x00000004) != 0) ||
+           (cInfo->rank == 2) ||
+           (cInfo->rank == 3) ||
+           creature->isWorldBoss();
+}
+
+static bool IsAffixEligibleCreature(Creature const* creature, CreatureTemplate const* cInfo)
+{
+    if (!creature || !cInfo || !creature->IsInWorld() || creature->IsCritter())
+        return false;
+    if (creature->IsTrigger() || ((cInfo->flags_extra & 0x00000080) != 0))
+        return false;
+    if (creature->IsPet() || creature->IsGuardian() || IsPlayerOwnedOrControlled(creature))
+        return false;
+    if (IsFriendlyOrCityNPC(creature, cInfo))
+        return false;
+    return true;
+}
+
+static bool IsAddonSubscriber(Player const* player)
+{
+    if (!player)
+        return false;
+    std::lock_guard<std::mutex> lock(EpicBossConfig::AddonMutex);
+    return EpicBossConfig::AddonSubscribers.count(player->GetGUID().GetRawValue()) > 0;
+}
+
+static void SendAddonPacket(Player* player, std::string const& payload)
+{
+    if (!player || !player->IsInWorld() || !player->GetSession() || IsLikelyBotPlayer(player))
+        return;
+
+    std::string fullMsg = std::string(EpicBossConfig::ADDON_PREFIX) + "\t" + payload;
+    WorldPacket data(SMSG_MESSAGECHAT, 32 + fullMsg.size());
+    data << uint8(CHAT_MSG_WHISPER);
+    data << int32(LANG_ADDON);
+    data << player->GetGUID();
+    data << uint32(0);
+    data << player->GetGUID();
+    data << uint32(fullMsg.size() + 1);
+    data << fullMsg;
+    data << uint8(0);
+    player->SendDirectMessage(&data);
+}
+
+static void SendAddonEventToast(Player* player, std::string const& title, std::string const& body)
+{
+    if (!player || !IsAddonSubscriber(player))
+        return;
+    bool syncOn = true;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        syncOn = EpicBossConfig::AddonSync;
+    }
+    if (!syncOn)
+        return;
+    SendAddonPacket(player, "EVENT|" + title + "|" + body);
+}
+
+static void SendAddonStateSync(Player* player)
+{
+    if (!player || !IsAddonSubscriber(player))
+        return;
+
+    std::ostringstream ossState, ossAfxCfg, ossAfxVal;
+    bool isAdmin = player->GetSession() && player->GetSession()->GetSecurity() >= SEC_ADMINISTRATOR;
+
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::AddonSync)
+            return;
+
+        ossState << "STATE|"
+            << (EpicBossConfig::Enable ? 1 : 0) << "|"
+            << (EpicBossConfig::AurasEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::SoundsEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::CameraShakeEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::TransmogEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::YellsEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::WeatherEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::SpellsEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::AggroResetEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::AppearanceEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::RenameEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::CreatureTypeEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::BlockNativeAIEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::ImmunitiesEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaBossStunImmunity ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaBossSilenceInterruptImmunity ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaBossCrowdControlImmunity ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaBossMovementImmunity ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaBossDisarmImmunity ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaRemoveElementalImmunities ? 1 : 0) << "|"
+            << (EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses ? 1 : 0) << "|"
+            << EpicBossConfig::VanillaElementalImmunitySchoolMask << "|"
+            << (EpicBossConfig::TBCRemoveElementalImmunities ? 1 : 0) << "|"
+            << (EpicBossConfig::TBCRemoveElementalImmunitiesAffectNonBosses ? 1 : 0) << "|"
+            << EpicBossConfig::TBCElementalImmunitySchoolMask << "|"
+            << (isAdmin ? 1 : 0);
+
+        ossAfxCfg << "AFXCFG|"
+            << (EpicBossConfig::AffixesEnable ? 1 : 0) << "|"
+            << (EpicBossConfig::AffixAffectDungeons ? 1 : 0) << "|"
+            << (EpicBossConfig::AffixAffectRaids ? 1 : 0) << "|"
+            << (EpicBossConfig::AffixAffectOverworld ? 1 : 0) << "|"
+            << EpicBossConfig::AffixRotationMode << "|"
+            << EpicBossConfig::AffixCount << "|"
+            << (EpicBossConfig::AffixAnnounceOnEnter ? 1 : 0) << "|"
+            << static_cast<uint32>(EpicBossConfig::AffixPoolMask) << "|"
+            << static_cast<uint32>(EpicBossConfig::AffixFixedMask);
+
+        ossAfxVal << "AFXVAL|"
+            << EpicBossConfig::AffixFortifiedDmgPct << "|" << EpicBossConfig::AffixFortifiedRedPct << "|"
+            << EpicBossConfig::AffixTyrannicalDmgPct << "|" << EpicBossConfig::AffixTyrannicalRedPct << "|"
+            << EpicBossConfig::AffixRagingHpPct << "|" << EpicBossConfig::AffixRagingDmgPct << "|"
+            << EpicBossConfig::AffixBolsteringRadius << "|" << EpicBossConfig::AffixBolsteringDmgPct << "|"
+            << EpicBossConfig::AffixBolsteringRedPct << "|" << EpicBossConfig::AffixBolsteringMaxStacks << "|"
+            << EpicBossConfig::AffixVampiricHealPct << "|" << EpicBossConfig::AffixVampiricCapPct << "|"
+            << EpicBossConfig::AffixNecroticPctPerStack << "|" << EpicBossConfig::AffixNecroticMaxStacks << "|"
+            << EpicBossConfig::AffixNecroticDurationSec << "|"
+            << EpicBossConfig::AffixSanguineRadius << "|" << EpicBossConfig::AffixSanguineHealPct << "|"
+            << EpicBossConfig::AffixSanguineDmgPct << "|"
+            << EpicBossConfig::AffixVolcanicIntervalSec << "|" << EpicBossConfig::AffixVolcanicDmgPct;
+    }
+
+    SendAddonPacket(player, ossState.str());
+    SendAddonPacket(player, ossAfxCfg.str());
+    SendAddonPacket(player, ossAfxVal.str());
+}
+
+static void SendAddonEnvSync(Player* player)
+{
+    if (!player || !IsAddonSubscriber(player))
+        return;
+
+    Map const* map = player->FindMap();
+    if (!map)
+        return;
+
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::AddonSync)
+            return;
+    }
+
+    bool isDun = false, isRaid = false, isBG = false;
+    GetMapEnv(map, isDun, isRaid, isBG);
+    uint8 envType = isBG ? 3 : (isRaid ? 2 : (isDun ? 1 : 0));
+
+    bool activeHere = false, isExcluded = false, isCustom = false;
+    std::string sourceLabel;
+    uint8 activeMask = ResolveMapAffixMask(map, activeHere, isExcluded, isCustom, sourceLabel);
+
+    std::ostringstream oss;
+    oss << "ENV|" << map->GetId() << "|" << static_cast<uint32>(map->GetSpawnMode())
+        << "|" << static_cast<uint32>(envType) << "|" << (isExcluded ? 1 : 0)
+        << "|" << (activeHere ? 1 : 0) << "|" << static_cast<uint32>(activeMask)
+        << "|" << (isCustom ? 1 : 0) << "|" << sourceLabel;
+    SendAddonPacket(player, oss.str());
+}
+
+static void SendAddonTargetSync(Player* player, Creature* creature)
+{
+    if (!player || !IsAddonSubscriber(player))
+        return;
+
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::AddonSync)
+            return;
+    }
+
+    if (!creature || !creature->IsInWorld() || !creature->FindMap())
+    {
+        SendAddonPacket(player, "TARGET|NONE");
+        return;
+    }
+
+    CreatureTemplate const* cInfo = creature->GetCreatureTemplate();
+    if (!cInfo)
+    {
+        SendAddonPacket(player, "TARGET|NONE");
+        return;
+    }
+
+    uint64 guid = creature->GetGUID().GetRawValue();
+    uint32 masterEntry = creature->GetEntry();
+    uint32 diffEntry = cInfo->Entry;
+    bool isBoss = IsCreatureBossForEpicBosses(creature, cInfo);
+
+    uint32 immMask = 0;
+    uint32 strippedMask = 0;
+    {
+        std::shared_lock<std::shared_mutex> lock(EpicBossConfig::ImmunityCacheMutex);
+        auto it = EpicBossConfig::ImmunityCache.find(guid);
+        if (it != EpicBossConfig::ImmunityCache.end())
+        {
+            if (it->second.AppliedStunImmunity)             immMask |= 1;
+            if (it->second.AppliedSilenceInterruptImmunity) immMask |= 2;
+            if (it->second.AppliedCrowdControlImmunity)     immMask |= 4;
+            if (it->second.AppliedMovementImmunity)         immMask |= 8;
+            if (it->second.AppliedDisarmImmunity)           immMask |= 16;
+            strippedMask |= it->second.RemovedNaturalSchoolMask;
+            for (auto const& e : it->second.StrippedSpellImmunities)
+                strippedMask |= (e.SchoolMask & ~e.KeptSchoolMask);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> tplLock(EpicBossConfig::NativeTemplateMutex);
+        auto itOrig = EpicBossConfig::NativeSchoolMaskBackup.find(diffEntry);
+        if (itOrig != EpicBossConfig::NativeSchoolMaskBackup.end())
+            strippedMask |= (itOrig->second & ~GetTemplateSchoolImmuneMaskField(cInfo));
+    }
+
+    uint32 featFlags = 0;
+    uint32 spellCount = 0;
+    uint32 aggroCount = 0;
+    uint32 ragHp = 30;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (EpicBossConfig::AurasEnable && FindBossEntry(EpicBossConfig::Auras, creature) != EpicBossConfig::Auras.end()) featFlags |= 1;
+        if (EpicBossConfig::SoundsEnable && FindBossEntry(EpicBossConfig::Sounds, creature) != EpicBossConfig::Sounds.end()) featFlags |= 2;
+        if (EpicBossConfig::CameraShakeEnable && FindBossEntry(EpicBossConfig::CameraShakes, creature) != EpicBossConfig::CameraShakes.end()) featFlags |= 4;
+        if (EpicBossConfig::TransmogEnable && FindBossEntry(EpicBossConfig::Transmogs, creature) != EpicBossConfig::Transmogs.end()) featFlags |= 8;
+        if (EpicBossConfig::YellsEnable && FindBossEntry(EpicBossConfig::Yells, creature) != EpicBossConfig::Yells.end()) featFlags |= 16;
+        if (EpicBossConfig::WeatherEnable && FindBossEntry(EpicBossConfig::Weathers, creature) != EpicBossConfig::Weathers.end()) featFlags |= 32;
+        if (EpicBossConfig::SpellsEnable)
+        {
+            auto itSp = FindBossEntry(EpicBossConfig::Spells, creature);
+            if (itSp != EpicBossConfig::Spells.end() && !itSp->second.empty())
+            {
+                featFlags |= 64;
+                spellCount = static_cast<uint32>(itSp->second.size());
+            }
+        }
+        if (EpicBossConfig::AggroResetEnable)
+        {
+            auto itAg = FindBossEntry(EpicBossConfig::AggroResets, creature);
+            if (itAg != EpicBossConfig::AggroResets.end() && !itAg->second.empty())
+            {
+                featFlags |= 128;
+                aggroCount = static_cast<uint32>(itAg->second.size());
+            }
+        }
+        if (EpicBossConfig::AppearanceEnable && FindBossEntry(EpicBossConfig::Appearances, creature) != EpicBossConfig::Appearances.end()) featFlags |= 256;
+        if (EpicBossConfig::RenameEnable && FindBossEntry(EpicBossConfig::Renames, creature) != EpicBossConfig::Renames.end()) featFlags |= 512;
+        if (EpicBossConfig::CreatureTypeEnable && FindBossEntry(EpicBossConfig::CreatureTypes, creature) != EpicBossConfig::CreatureTypes.end()) featFlags |= 1024;
+        if (EpicBossConfig::BlockNativeAIEnable &&
+            (EpicBossConfig::BlockNativeAICreatures.count(masterEntry) > 0 || EpicBossConfig::BlockNativeAICreatures.count(diffEntry) > 0))
+            featFlags |= 2048;
+        ragHp = EpicBossConfig::AffixRagingHpPct;
+    }
+
+    uint8 bolStacks = 0;
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        auto itB = EpicBossConfig::CreatureBolsteringStacks.find(guid);
+        if (itB != EpicBossConfig::CreatureBolsteringStacks.end())
+            bolStacks = itB->second;
+    }
+
+    bool afxActive = false, afxExcl = false, afxCust = false;
+    std::string afxSrc;
+    uint8 activeMask = ResolveMapAffixMask(creature->FindMap(), afxActive, afxExcl, afxCust, afxSrc);
+    bool isRaging = afxActive && ((activeMask & EpicBossConfig::AFFIX_RAGING) != 0) &&
+                    creature->IsInCombat() && creature->GetHealthPct() <= static_cast<float>(ragHp);
+
+    std::string safeName = creature->GetName();
+    for (char& ch : safeName)
+        if (ch == '|' || ch == '\t' || ch == '\r' || ch == '\n')
+            ch = ' ';
+    if (safeName.size() > 48u)
+        safeName.resize(48u);
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "TGT|" << masterEntry << "|" << diffEntry << "|" << static_cast<uint32>(cInfo->expansion)
+        << "|" << (isBoss ? 1 : 0) << "|" << immMask << "|" << strippedMask
+        << "|" << featFlags << "|" << spellCount << "|" << aggroCount
+        << "|" << static_cast<uint32>(bolStacks) << "|" << (isRaging ? 1 : 0)
+        << "|" << creature->GetFloatValue(OBJECT_FIELD_SCALE_X) << "|" << static_cast<uint32>(cInfo->type)
+        << "|" << safeName;
+    SendAddonPacket(player, oss.str());
+}
+
+static void BroadcastAddonStateToAll()
+{
+    std::vector<ObjectGuid> subs;
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AddonMutex);
+        if (EpicBossConfig::AddonSubscribers.empty())
+            return;
+        subs.reserve(EpicBossConfig::AddonSubscribers.size());
+        for (auto const& kv : EpicBossConfig::AddonSubscribers)
+            subs.push_back(kv.second);
+    }
+
+    for (ObjectGuid const& guid : subs)
+    {
+        if (Player* p = ObjectAccessor::FindPlayer(guid))
+        {
+            if (p->IsInWorld())
+            {
+                SendAddonStateSync(p);
+                SendAddonEnvSync(p);
+            }
+        }
+    }
+}
+
+static void RegisterAddonSubscriber(Player* player, Creature* selectedCreature, bool targetOnly)
+{
+    if (!player || IsLikelyBotPlayer(player))
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AddonMutex);
+        EpicBossConfig::AddonSubscribers[player->GetGUID().GetRawValue()] = player->GetGUID();
+    }
+
+    if (targetOnly)
+    {
+        SendAddonTargetSync(player, selectedCreature);
+        return;
+    }
+
+    SendAddonStateSync(player);
+    SendAddonEnvSync(player);
+    if (selectedCreature)
+        SendAddonTargetSync(player, selectedCreature);
+}
+
+static float ComputeAffixOutDamageMult(Creature* attacker, uint8 activeMask, bool isBoss)
+{
+    uint32 fortDmg = 20, tyrDmg = 20, ragHp = 30, ragDmg = 35, bolDmg = 12;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        fortDmg = EpicBossConfig::AffixFortifiedDmgPct;
+        tyrDmg  = EpicBossConfig::AffixTyrannicalDmgPct;
+        ragHp   = EpicBossConfig::AffixRagingHpPct;
+        ragDmg  = EpicBossConfig::AffixRagingDmgPct;
+        bolDmg  = EpicBossConfig::AffixBolsteringDmgPct;
+    }
+
+    float mult = 1.0f;
+    if (!isBoss && (activeMask & EpicBossConfig::AFFIX_FORTIFIED) != 0)
+        mult *= (1.0f + static_cast<float>(fortDmg) / 100.0f);
+
+    if (isBoss && (activeMask & EpicBossConfig::AFFIX_TYRANNICAL) != 0)
+        mult *= (1.0f + static_cast<float>(tyrDmg) / 100.0f);
+
+    if ((activeMask & EpicBossConfig::AFFIX_RAGING) != 0 && attacker->GetHealthPct() <= static_cast<float>(ragHp))
+    {
+        mult *= (1.0f + static_cast<float>(ragDmg) / 100.0f);
+
+        uint64 guid = attacker->GetGUID().GetRawValue();
+        bool newlyRaging = false;
+        {
+            std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+            if (EpicBossConfig::CreatureRagingAnnounced.insert(guid).second)
+                newlyRaging = true;
+        }
+        if (newlyRaging)
+        {
+            attacker->HandleEmoteCommand(15); // EMOTE_ONESHOT_ROAR
+            if (Map* map = attacker->FindMap())
+            {
+                auto const& players = map->GetPlayers();
+                for (auto itr = players.begin(); itr != players.end(); ++itr)
+                {
+                    if (Player* p = itr->GetSource())
+                        if (p->IsInWorld() && attacker->IsWithinDistInMap(p, 60.0f))
+                            SendAddonEventToast(p, "Raging!", attacker->GetName() + " is enraged!");
+                }
+            }
+        }
+    }
+
+    if ((activeMask & EpicBossConfig::AFFIX_BOLSTERING) != 0)
+    {
+        uint8 stacks = 0;
+        {
+            std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+            auto it = EpicBossConfig::CreatureBolsteringStacks.find(attacker->GetGUID().GetRawValue());
+            if (it != EpicBossConfig::CreatureBolsteringStacks.end())
+                stacks = it->second;
+        }
+        if (stacks > 0)
+            mult *= (1.0f + (static_cast<float>(bolDmg) * static_cast<float>(stacks)) / 100.0f);
+    }
+
+    return mult;
+}
+
+static float ComputeAffixInDamageMult(Creature* victim, uint8 activeMask, bool isBoss)
+{
+    uint32 fortRed = 15, tyrRed = 20, bolRed = 8;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        fortRed = EpicBossConfig::AffixFortifiedRedPct;
+        tyrRed  = EpicBossConfig::AffixTyrannicalRedPct;
+        bolRed  = EpicBossConfig::AffixBolsteringRedPct;
+    }
+
+    float mult = 1.0f;
+    if (!isBoss && (activeMask & EpicBossConfig::AFFIX_FORTIFIED) != 0)
+        mult *= std::max(0.10f, 1.0f - static_cast<float>(fortRed) / 100.0f);
+
+    if (isBoss && (activeMask & EpicBossConfig::AFFIX_TYRANNICAL) != 0)
+        mult *= std::max(0.10f, 1.0f - static_cast<float>(tyrRed) / 100.0f);
+
+    if ((activeMask & EpicBossConfig::AFFIX_BOLSTERING) != 0)
+    {
+        uint8 stacks = 0;
+        {
+            std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+            auto it = EpicBossConfig::CreatureBolsteringStacks.find(victim->GetGUID().GetRawValue());
+            if (it != EpicBossConfig::CreatureBolsteringStacks.end())
+                stacks = it->second;
+        }
+        if (stacks > 0)
+            mult *= std::max(0.15f, 1.0f - (static_cast<float>(bolRed) * static_cast<float>(stacks)) / 100.0f);
+    }
+
+    return mult;
+}
+
+static void ApplyVampiricLifesteal(Creature* attacker, uint32 dealtDamage, uint8 activeMask)
+{
+    if (!attacker || dealtDamage == 0 || (activeMask & EpicBossConfig::AFFIX_VAMPIRIC) == 0)
+        return;
+    if (!attacker->IsAlive() || attacker->GetHealth() >= attacker->GetMaxHealth())
+        return;
+
+    uint32 healPct = 25, capPct = 5;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        healPct = EpicBossConfig::AffixVampiricHealPct;
+        capPct  = EpicBossConfig::AffixVampiricCapPct;
+    }
+
+    if (healPct == 0)
+        return;
+
+    uint32 rawHeal = static_cast<uint32>(static_cast<double>(dealtDamage) * (static_cast<double>(healPct) / 100.0));
+    uint32 maxPerHit = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(attacker->GetMaxHealth()) * (static_cast<double>(capPct) / 100.0)));
+    uint32 finalHeal = std::min(rawHeal, maxPerHit);
+    if (finalHeal > 0)
+        attacker->ModifyHealth(static_cast<int32>(finalHeal));
+}
+
+static void ApplyNecroticHit(Unit* victim, uint8 activeMask)
+{
+    if (!victim || (activeMask & EpicBossConfig::AFFIX_NECROTIC) == 0)
+        return;
+    if (!victim->IsPlayer() && !IsPlayerOwnedOrControlled(victim))
+        return;
+
+    uint32 maxStacks = 15, durSec = 8;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        maxStacks = EpicBossConfig::AffixNecroticMaxStacks;
+        durSec    = EpicBossConfig::AffixNecroticDurationSec;
+    }
+
+    if (maxStacks == 0 || durSec == 0)
+        return;
+
+    uint64 nowMs = GetSteadyNowMs();
+    uint64 guid = victim->GetGUID().GetRawValue();
+    uint8 newStacks = 1;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        auto& st = EpicBossConfig::PlayerNecroticStates[guid];
+        if (st.ExpireMs > nowMs)
+            st.Stacks = static_cast<uint8>(std::min<uint32>(maxStacks, static_cast<uint32>(st.Stacks) + 1u));
+        else
+            st.Stacks = 1;
+        st.ExpireMs = nowMs + static_cast<uint64>(durSec) * 1000ULL;
+        newStacks = st.Stacks;
+    }
+
+    if (Player* p = victim->ToPlayer())
+    {
+        if (IsAddonSubscriber(p))
+            SendAddonPacket(p, "NEC|" + std::to_string(newStacks) + "|" + std::to_string(durSec));
+    }
+}
+
+static void TickInstanceVolcanicAffix(Player* driverPlayer)
+{
+    if (!driverPlayer || !driverPlayer->IsInWorld() || !driverPlayer->IsAlive() || !driverPlayer->IsInCombat())
+        return;
+
+    Map* map = driverPlayer->FindMap();
+    if (!map)
+        return;
+
+    bool afxActive = false, afxExcl = false, afxCust = false;
+    std::string afxSrc;
+    uint8 activeMask = ResolveMapAffixMask(map, afxActive, afxExcl, afxCust, afxSrc);
+    if (!afxActive || (activeMask & EpicBossConfig::AFFIX_VOLCANIC) == 0)
+        return;
+
+    uint32 intervalSec = 10, dmgPct = 10;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        intervalSec = std::max<uint32>(3u, EpicBossConfig::AffixVolcanicIntervalSec);
+        dmgPct      = std::clamp<uint32>(EpicBossConfig::AffixVolcanicDmgPct, 1u, 50u);
+    }
+
+    uint32 instKey = map->GetInstanceId();
+    uint64 nowMs = GetSteadyNowMs();
+    bool shouldFire = false;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        uint64& nextMs = EpicBossConfig::InstanceVolcanicNextMs[instKey];
+        if (nextMs == 0)
+        {
+            nextMs = nowMs + static_cast<uint64>(intervalSec) * 1000ULL;
+        }
+        else if (nowMs >= nextMs)
+        {
+            nextMs = nowMs + static_cast<uint64>(intervalSec) * 1000ULL;
+            shouldFire = true;
+        }
+    }
+
+    if (!shouldFire)
+        return;
+
+    std::vector<Player*> rangedTargets;
+    std::vector<Player*> allCombatTargets;
+    auto const& players = map->GetPlayers();
+    for (auto itr = players.begin(); itr != players.end(); ++itr)
+    {
+        Player* p = itr->GetSource();
+        if (!p || !p->IsInWorld() || !p->IsAlive() || p->IsGameMaster() || !p->IsInCombat())
+            continue;
+        if (instKey == 0 && !driverPlayer->IsWithinDistInMap(p, 80.0f))
+            continue;
+
+        allCombatTargets.push_back(p);
+        Unit* att = p->getAttackerForHelper();
+        if (!att || !p->IsWithinDistInMap(att, 8.0f))
+            rangedTargets.push_back(p);
+    }
+
+    std::vector<Player*>& pool = !rangedTargets.empty() ? rangedTargets : allCombatTargets;
+    if (pool.empty())
+        return;
+
+    Player* victim = pool[urand(0, static_cast<uint32>(pool.size() - 1))];
+    Unit* dmgSource = victim->getAttackerForHelper();
+
+    if (!dmgSource || dmgSource == victim)
+        dmgSource = victim;
+
+    uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(victim->GetMaxHealth()) * (static_cast<double>(dmgPct) / 100.0)));
+    Unit::DealDamage(dmgSource, victim, dmg, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FIRE, nullptr, false);
+    victim->CastSpell(victim, 24085, true);
+    SendAddonEventToast(victim, "Volcanic Eruption!", "-" + std::to_string(dmg) + " Fire damage (" + std::to_string(dmgPct) + "% HP)");
+}
+
 //--------------------------------------------------------------------------------------------------
-// Recursive Player Event: Thread-Safe Live .reload config Sync for Nearby Spawned Creatures
+// Recursive Player Event: Thread-Safe Live .reload config Sync + Volcanic Affix Tick
 //--------------------------------------------------------------------------------------------------
 class EpicBossPlayerConfigSyncEvent : public BasicEvent
 {
@@ -2490,6 +3429,8 @@ public:
     {
         if (!_player || !_player->IsInWorld())
             return true;
+
+        TickInstanceVolcanicAffix(_player);
 
         uint64 currentRev = EpicBossConfig::ConfigRevision.load(std::memory_order_acquire);
         if (_lastRevision != currentRev)
@@ -2884,6 +3825,40 @@ void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
         EpicBossConfig::BlockNativeAICreatures = ParseUInt32Set(
             sConfigMgr->GetOption<std::string>("EpicBosses.BlockNativeAI", ""));
 
+        // 14. Companion Addon Sync & Dungeon/Raid Affixes
+        EpicBossConfig::AddonSync                = sConfigMgr->GetOption<bool>("EpicBosses.AddonSync", true);
+        EpicBossConfig::AffixesEnable            = sConfigMgr->GetOption<bool>("EpicBosses.Affixes.Enable", false);
+        EpicBossConfig::AffixAffectDungeons      = sConfigMgr->GetOption<bool>("EpicBosses.Affixes.AffectDungeons", true);
+        EpicBossConfig::AffixAffectRaids         = sConfigMgr->GetOption<bool>("EpicBosses.Affixes.AffectRaids", true);
+        EpicBossConfig::AffixAffectOverworld     = sConfigMgr->GetOption<bool>("EpicBosses.Affixes.AffectOverworld", false);
+        EpicBossConfig::AffixRotationMode        = std::min<uint32>(3u, sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.RotationMode", 1u));
+        EpicBossConfig::AffixCount               = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Count", 2u), 1u, 4u);
+        EpicBossConfig::AffixAnnounceOnEnter     = sConfigMgr->GetOption<bool>("EpicBosses.Affixes.AnnounceOnEnter", true);
+        EpicBossConfig::AffixPoolMask            = ParseAffixListToMask(sConfigMgr->GetOption<std::string>("EpicBosses.Affixes.Pool", "all"));
+        EpicBossConfig::AffixFixedMask           = ParseAffixListToMask(sConfigMgr->GetOption<std::string>("EpicBosses.Affixes.FixedList", "fortified,raging"));
+        EpicBossConfig::AffixExcludedMaps        = ParseUInt32Set(sConfigMgr->GetOption<std::string>("EpicBosses.Affixes.ExcludedMaps", ""));
+
+        EpicBossConfig::AffixFortifiedDmgPct     = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Fortified.DmgPct", 20u), 0u, 200u);
+        EpicBossConfig::AffixFortifiedRedPct     = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Fortified.RedPct", 15u), 0u, 80u);
+        EpicBossConfig::AffixTyrannicalDmgPct    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Tyrannical.DmgPct", 20u), 0u, 200u);
+        EpicBossConfig::AffixTyrannicalRedPct    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Tyrannical.RedPct", 20u), 0u, 80u);
+        EpicBossConfig::AffixRagingHpPct         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Raging.HpPct", 30u), 5u, 95u);
+        EpicBossConfig::AffixRagingDmgPct        = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Raging.DmgPct", 35u), 0u, 200u);
+        EpicBossConfig::AffixBolsteringRadius    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Bolstering.Radius", 30u), 5u, 100u);
+        EpicBossConfig::AffixBolsteringDmgPct    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Bolstering.DmgPct", 12u), 0u, 100u);
+        EpicBossConfig::AffixBolsteringRedPct    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Bolstering.RedPct", 8u), 0u, 50u);
+        EpicBossConfig::AffixBolsteringMaxStacks = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Bolstering.MaxStacks", 5u), 1u, 20u);
+        EpicBossConfig::AffixVampiricHealPct     = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Vampiric.HealPct", 25u), 0u, 200u);
+        EpicBossConfig::AffixVampiricCapPct      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Vampiric.CapPct", 5u), 1u, 50u);
+        EpicBossConfig::AffixNecroticPctPerStack = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Necrotic.PctPerStack", 3u), 1u, 25u);
+        EpicBossConfig::AffixNecroticMaxStacks   = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Necrotic.MaxStacks", 15u), 1u, 50u);
+        EpicBossConfig::AffixNecroticDurationSec = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Necrotic.DurationSec", 8u), 2u, 30u);
+        EpicBossConfig::AffixSanguineRadius      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Sanguine.Radius", 10u), 3u, 40u);
+        EpicBossConfig::AffixSanguineHealPct     = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Sanguine.HealPct", 10u), 0u, 50u);
+        EpicBossConfig::AffixSanguineDmgPct      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Sanguine.DmgPct", 6u), 0u, 50u);
+        EpicBossConfig::AffixVolcanicIntervalSec = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Volcanic.IntervalSec", 10u), 3u, 60u);
+        EpicBossConfig::AffixVolcanicDmgPct      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("EpicBosses.Affixes.Volcanic.DmgPct", 10u), 1u, 50u);
+
         modEnabled   = EpicBossConfig::Enable;
         appCount     = EpicBossConfig::Appearances.size();
         renCount     = EpicBossConfig::Renames.size();
@@ -2892,9 +3867,18 @@ void Epic_Bosses_WorldScript::OnAfterConfigLoad(bool reload)
     }
 
     if (reload)
+    {
         ApplyOrRevertRAMCreatureTemplateOverrides();
+        {
+            std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+            EpicBossConfig::InstanceAffixOverrides.clear();
+            EpicBossConfig::InstanceAffixRolled.clear();
+        }
+    }
 
     EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+    if (reload)
+        BroadcastAddonStateToAll();
 
     LOG_INFO("module", "[EpicBosses] Config loaded (reload={}): Enable={}, Appearances={}, Renames={}, CreatureTypes={}, BlockNativeAI={}",
         reload, modEnabled, appCount, renCount, typeCount, blockAICount);
@@ -2989,6 +3973,11 @@ void Epic_Bosses_CreatureScript::OnCreatureRemoveWorld(Creature* creature)
         std::unique_lock<std::shared_mutex> lock(EpicBossConfig::RPStateMutex);
         EpicBossConfig::RPStateCache.erase(guid);
         EpicBossConfig::ActiveSyncCreatures.erase(guid);
+    }
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::CreatureBolsteringStacks.erase(guid);
+        EpicBossConfig::CreatureRagingAnnounced.erase(guid);
     }
 }
 
@@ -3104,8 +4093,276 @@ void Epic_Bosses_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* /*victim*/)
     }
 }
 
+void Epic_Bosses_UnitScript::OnUnitDeath(Unit* unit, Unit* /*killer*/)
+{
+    if (!unit)
+        return;
+
+    Creature* deadCreature = unit->ToCreature();
+    if (!deadCreature || !deadCreature->IsInWorld())
+        return;
+
+    uint64 deadGuid = deadCreature->GetGUID().GetRawValue();
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::CreatureBolsteringStacks.erase(deadGuid);
+        EpicBossConfig::CreatureRagingAnnounced.erase(deadGuid);
+    }
+
+    CreatureTemplate const* cInfo = deadCreature->GetCreatureTemplate();
+    if (!IsAffixEligibleCreature(deadCreature, cInfo))
+        return;
+
+    if (IsCreatureBossForEpicBosses(deadCreature, cInfo))
+        return;
+
+    Map* map = deadCreature->FindMap();
+    if (!map)
+        return;
+
+    bool afxActive = false, afxExcl = false, afxCust = false;
+    std::string afxSrc;
+    uint8 activeMask = ResolveMapAffixMask(map, afxActive, afxExcl, afxCust, afxSrc);
+    if (!afxActive || ((activeMask & (EpicBossConfig::AFFIX_BOLSTERING | EpicBossConfig::AFFIX_SANGUINE)) == 0))
+        return;
+
+    uint32 bolRad = 30, bolMax = 5, sangRad = 10, sangHeal = 10, sangDmg = 6;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        bolRad   = EpicBossConfig::AffixBolsteringRadius;
+        bolMax   = EpicBossConfig::AffixBolsteringMaxStacks;
+        sangRad  = EpicBossConfig::AffixSanguineRadius;
+        sangHeal = EpicBossConfig::AffixSanguineHealPct;
+        sangDmg  = EpicBossConfig::AffixSanguineDmgPct;
+    }
+
+    if ((activeMask & EpicBossConfig::AFFIX_BOLSTERING) != 0 && bolRad > 0 && bolMax > 0)
+    {
+        std::list<Creature*> allies;
+        Acore::AnyUnitInObjectRangeCheck check(deadCreature, static_cast<float>(bolRad));
+        Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(deadCreature, allies, check);
+        Cell::VisitObjects(deadCreature, searcher, static_cast<float>(bolRad));
+
+        for (Creature* ally : allies)
+        {
+            if (!ally || ally == deadCreature || !ally->IsAlive() || ally->isDead() || !ally->IsInCombat())
+                continue;
+            CreatureTemplate const* aInfo = ally->GetCreatureTemplate();
+            if (!IsAffixEligibleCreature(ally, aInfo) || IsCreatureBossForEpicBosses(ally, aInfo))
+                continue;
+
+            std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+            uint8& stk = EpicBossConfig::CreatureBolsteringStacks[ally->GetGUID().GetRawValue()];
+            if (stk < bolMax)
+                ++stk;
+        }
+    }
+
+    if ((activeMask & EpicBossConfig::AFFIX_SANGUINE) != 0 && sangRad > 0)
+    {
+        if (sangHeal > 0)
+        {
+            std::list<Creature*> allies;
+            Acore::AnyUnitInObjectRangeCheck check(deadCreature, static_cast<float>(sangRad));
+            Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(deadCreature, allies, check);
+            Cell::VisitObjects(deadCreature, searcher, static_cast<float>(sangRad));
+
+            for (Creature* ally : allies)
+            {
+                if (!ally || ally == deadCreature || !ally->IsAlive() || ally->isDead() || !ally->IsInCombat())
+                    continue;
+                CreatureTemplate const* aInfo = ally->GetCreatureTemplate();
+                if (!IsAffixEligibleCreature(ally, aInfo))
+                    continue;
+                uint32 healAmt = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(ally->GetMaxHealth()) * (static_cast<double>(sangHeal) / 100.0)));
+                ally->ModifyHealth(static_cast<int32>(healAmt));
+            }
+        }
+
+        if (sangDmg > 0)
+        {
+            auto const& players = map->GetPlayers();
+            for (auto itr = players.begin(); itr != players.end(); ++itr)
+            {
+                Player* p = itr->GetSource();
+                if (!p || !p->IsInWorld() || !p->IsAlive() || p->IsGameMaster())
+                    continue;
+                if (!deadCreature->IsWithinDistInMap(p, static_cast<float>(sangRad)))
+                    continue;
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(p->GetMaxHealth()) * (static_cast<double>(sangDmg) / 100.0)));
+                Unit::DealDamage(deadCreature, p, dmg, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_SHADOW, nullptr, false);
+            }
+        }
+    }
+}
+
+void Epic_Bosses_UnitScript::ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage)
+{
+    if (!target || !attacker || damage == 0)
+        return;
+
+    Map const* map = attacker->FindMap();
+    if (!map)
+        return;
+
+    bool afxActive = false, afxExcl = false, afxCust = false;
+    std::string afxSrc;
+    uint8 activeMask = ResolveMapAffixMask(map, afxActive, afxExcl, afxCust, afxSrc);
+    if (!afxActive || activeMask == 0)
+        return;
+
+    if (Creature* cAtt = attacker->ToCreature())
+    {
+        CreatureTemplate const* cInfo = cAtt->GetCreatureTemplate();
+        if (IsAffixEligibleCreature(cAtt, cInfo))
+        {
+            bool isBoss = IsCreatureBossForEpicBosses(cAtt, cInfo);
+            float mult = ComputeAffixOutDamageMult(cAtt, activeMask, isBoss);
+            if (std::abs(mult - 1.0f) > 0.001f)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * static_cast<double>(mult)));
+
+            ApplyVampiricLifesteal(cAtt, damage, activeMask);
+            ApplyNecroticHit(target, activeMask);
+        }
+    }
+
+    if (Creature* cVic = target->ToCreature())
+    {
+        CreatureTemplate const* cInfo = cVic->GetCreatureTemplate();
+        if (IsAffixEligibleCreature(cVic, cInfo))
+        {
+            bool isBoss = IsCreatureBossForEpicBosses(cVic, cInfo);
+            float mult = ComputeAffixInDamageMult(cVic, activeMask, isBoss);
+            if (std::abs(mult - 1.0f) > 0.001f)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * static_cast<double>(mult)));
+        }
+    }
+}
+
+void Epic_Bosses_UnitScript::ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/)
+{
+    if (!target || !attacker || damage <= 0)
+        return;
+
+    Map const* map = target->FindMap();
+    if (!map)
+        return;
+
+    bool afxActive = false, afxExcl = false, afxCust = false;
+    std::string afxSrc;
+    uint8 activeMask = ResolveMapAffixMask(map, afxActive, afxExcl, afxCust, afxSrc);
+    if (!afxActive || activeMask == 0)
+        return;
+
+    if (Creature* cAtt = attacker->ToCreature())
+    {
+        CreatureTemplate const* cInfo = cAtt->GetCreatureTemplate();
+        if (IsAffixEligibleCreature(cAtt, cInfo))
+        {
+            bool isBoss = IsCreatureBossForEpicBosses(cAtt, cInfo);
+            float mult = ComputeAffixOutDamageMult(cAtt, activeMask, isBoss);
+            if (std::abs(mult - 1.0f) > 0.001f)
+                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * static_cast<double>(mult)));
+
+            ApplyVampiricLifesteal(cAtt, static_cast<uint32>(damage), activeMask);
+        }
+    }
+
+    if (Creature* cVic = target->ToCreature())
+    {
+        CreatureTemplate const* cInfo = cVic->GetCreatureTemplate();
+        if (IsAffixEligibleCreature(cVic, cInfo))
+        {
+            bool isBoss = IsCreatureBossForEpicBosses(cVic, cInfo);
+            float mult = ComputeAffixInDamageMult(cVic, activeMask, isBoss);
+            if (std::abs(mult - 1.0f) > 0.001f)
+                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * static_cast<double>(mult)));
+        }
+    }
+}
+
+void Epic_Bosses_UnitScript::ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* /*spellInfo*/)
+{
+    if (!target || !attacker || damage == 0)
+        return;
+
+    Map const* map = target->FindMap();
+    if (!map)
+        return;
+
+    bool afxActive = false, afxExcl = false, afxCust = false;
+    std::string afxSrc;
+    uint8 activeMask = ResolveMapAffixMask(map, afxActive, afxExcl, afxCust, afxSrc);
+    if (!afxActive || activeMask == 0)
+        return;
+
+    if (Creature* cAtt = attacker->ToCreature())
+    {
+        CreatureTemplate const* cInfo = cAtt->GetCreatureTemplate();
+        if (IsAffixEligibleCreature(cAtt, cInfo))
+        {
+            bool isBoss = IsCreatureBossForEpicBosses(cAtt, cInfo);
+            float mult = ComputeAffixOutDamageMult(cAtt, activeMask, isBoss);
+            if (std::abs(mult - 1.0f) > 0.001f)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * static_cast<double>(mult)));
+        }
+    }
+
+    if (Creature* cVic = target->ToCreature())
+    {
+        CreatureTemplate const* cInfo = cVic->GetCreatureTemplate();
+        if (IsAffixEligibleCreature(cVic, cInfo))
+        {
+            bool isBoss = IsCreatureBossForEpicBosses(cVic, cInfo);
+            float mult = ComputeAffixInDamageMult(cVic, activeMask, isBoss);
+            if (std::abs(mult - 1.0f) > 0.001f)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * static_cast<double>(mult)));
+        }
+    }
+}
+
+void Epic_Bosses_UnitScript::ModifyHealReceived(Unit* target, Unit* /*healer*/, uint32& addhealth, SpellInfo const* /*spellInfo*/)
+{
+    if (!target || addhealth == 0 || !target->IsInCombat())
+        return;
+    if (!target->IsPlayer() && !IsPlayerOwnedOrControlled(target))
+        return;
+
+    uint64 guid = target->GetGUID().GetRawValue();
+    uint64 nowMs = GetSteadyNowMs();
+    uint8 stacks = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        auto it = EpicBossConfig::PlayerNecroticStates.find(guid);
+        if (it == EpicBossConfig::PlayerNecroticStates.end())
+            return;
+        if (it->second.ExpireMs <= nowMs)
+        {
+            EpicBossConfig::PlayerNecroticStates.erase(it);
+            return;
+        }
+        stacks = it->second.Stacks;
+    }
+
+    if (stacks == 0)
+        return;
+
+    uint32 pctPerStack = 3;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::Enable || !EpicBossConfig::AffixesEnable)
+            return;
+        pctPerStack = EpicBossConfig::AffixNecroticPctPerStack;
+    }
+
+    uint32 totalRedPct = std::min<uint32>(90u, static_cast<uint32>(stacks) * pctPerStack);
+    float mult = 1.0f - static_cast<float>(totalRedPct) / 100.0f;
+    addhealth = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(addhealth) * static_cast<double>(mult)));
+}
+
 //--------------------------------------------------------------------------------------------------
-// PlayerScript: Client Query Cache & Live .reload config Synchronization
+// PlayerScript: Client Query Cache, Addon Sync & Instance Affix Entry Announcements
 //--------------------------------------------------------------------------------------------------
 void Epic_Bosses_PlayerScript::OnPlayerLogin(Player* player)
 {
@@ -3117,8 +4374,27 @@ void Epic_Bosses_PlayerScript::OnPlayerLogin(Player* player)
         EpicBossConfig::PlayerSentQueryRevision.erase(player->GetGUID().GetRawValue());
     }
 
-    // Passing 0 triggers an initial sync 1s after login, then automatically reacts to every .reload config
     player->m_Events.AddEvent(new EpicBossPlayerConfigSyncEvent(player, 0), player->m_Events.CalculateTime(1000));
+}
+
+void Epic_Bosses_PlayerScript::OnPlayerLogout(Player* player)
+{
+    if (!player)
+        return;
+
+    uint64 guid = player->GetGUID().GetRawValue();
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::QuerySyncMutex);
+        EpicBossConfig::PlayerSentQueryRevision.erase(guid);
+    }
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AddonMutex);
+        EpicBossConfig::AddonSubscribers.erase(guid);
+    }
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::PlayerNecroticStates.erase(guid);
+    }
 }
 
 void Epic_Bosses_PlayerScript::OnPlayerMapChanged(Player* player)
@@ -3131,6 +4407,30 @@ void Epic_Bosses_PlayerScript::OnPlayerMapChanged(Player* player)
         EpicBossConfig::PlayerSentQueryRevision.erase(player->GetGUID().GetRawValue());
     }
 
+    if (IsAddonSubscriber(player))
+        SendAddonEnvSync(player);
+
+    bool announce = false;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        announce = EpicBossConfig::Enable && EpicBossConfig::AffixesEnable && EpicBossConfig::AffixAnnounceOnEnter;
+    }
+
+    if (announce && !IsLikelyBotPlayer(player) && player->FindMap())
+    {
+        Map const* map = player->FindMap();
+        bool isDun = false, isRaid = false, isBG = false;
+        GetMapEnv(map, isDun, isRaid, isBG);
+        if (isDun || isRaid)
+        {
+            bool act = false, excl = false, cust = false;
+            std::string src;
+            uint8 mask = ResolveMapAffixMask(map, act, excl, cust, src);
+            if (act && mask != 0 && player->GetSession())
+                ChatHandler(player->GetSession()).PSendSysMessage("|cffff8833[Epic Bosses]|r Active Instance Affixes ({}): {}", src, FormatAffixMaskNames(mask));
+        }
+    }
+
     player->m_Events.AddEvent(new EpicBossCallbackEvent(
         [player]()
         {
@@ -3140,10 +4440,725 @@ void Epic_Bosses_PlayerScript::OnPlayerMapChanged(Player* player)
     ), player->m_Events.CalculateTime(1000));
 }
 
+//==================================================================================================
+// CommandScript: .epicbosses (info, status, sync, toggle, set, affix, target)
+//==================================================================================================
+
+Acore::ChatCommands::ChatCommandTable epic_bosses_commandscript::GetCommands() const
+{
+    using namespace Acore::ChatCommands;
+
+    static ChatCommandTable affixCommandTable =
+    {
+        { "list",   HandleAffixListCommand,   SEC_PLAYER,        Console::No },
+        { "set",    HandleAffixSetCommand,    SEC_ADMINISTRATOR, Console::No },
+        { "toggle", HandleAffixToggleCommand, SEC_ADMINISTRATOR, Console::No },
+        { "reroll", HandleAffixRerollCommand, SEC_ADMINISTRATOR, Console::No },
+        { "clear",  HandleAffixClearCommand,  SEC_ADMINISTRATOR, Console::No }
+    };
+
+    static ChatCommandTable targetCommandTable =
+    {
+        { "aura",       HandleTargetAuraCommand,       SEC_ADMINISTRATOR, Console::No },
+        { "appearance", HandleTargetAppearanceCommand, SEC_ADMINISTRATOR, Console::No },
+        { "rename",     HandleTargetRenameCommand,     SEC_ADMINISTRATOR, Console::No },
+        { "type",       HandleTargetTypeCommand,       SEC_ADMINISTRATOR, Console::No },
+        { "blockai",    HandleTargetBlockAICommand,    SEC_ADMINISTRATOR, Console::No },
+        { "clear",      HandleTargetClearCommand,      SEC_ADMINISTRATOR, Console::No }
+    };
+
+    static ChatCommandTable rootTable =
+    {
+        { "info",   HandleInfoCommand,   SEC_PLAYER,        Console::No },
+        { "status", HandleStatusCommand, SEC_PLAYER,        Console::No },
+        { "sync",   HandleSyncCommand,   SEC_PLAYER,        Console::No },
+        { "toggle", HandleToggleCommand, SEC_ADMINISTRATOR, Console::No },
+        { "set",    HandleSetCommand,    SEC_ADMINISTRATOR, Console::No },
+        { "affix",  affixCommandTable },
+        { "target", targetCommandTable }
+    };
+
+    static ChatCommandTable commandTable = { { "epicbosses", rootTable } };
+    return commandTable;
+}
+
+bool epic_bosses_commandscript::HandleInfoCommand(ChatHandler* handler)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+
+    bool modOn, afxOn, afxDun, afxRaid, afxOW, immOn, vElem, tElem;
+    uint32 rotMode, afxCount, vMask, tMask;
+    size_t nAuras, nSpells, nApp, nRen, nTypes, nBlockAI;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        modOn    = EpicBossConfig::Enable;
+        afxOn    = EpicBossConfig::AffixesEnable;
+        afxDun   = EpicBossConfig::AffixAffectDungeons;
+        afxRaid  = EpicBossConfig::AffixAffectRaids;
+        afxOW    = EpicBossConfig::AffixAffectOverworld;
+        rotMode  = EpicBossConfig::AffixRotationMode;
+        afxCount = EpicBossConfig::AffixCount;
+        immOn    = EpicBossConfig::ImmunitiesEnable;
+        vElem    = EpicBossConfig::VanillaRemoveElementalImmunities;
+        vMask    = EpicBossConfig::VanillaElementalImmunitySchoolMask;
+        tElem    = EpicBossConfig::TBCRemoveElementalImmunities;
+        tMask    = EpicBossConfig::TBCElementalImmunitySchoolMask;
+        nAuras   = EpicBossConfig::Auras.size();
+        nSpells  = EpicBossConfig::Spells.size();
+        nApp     = EpicBossConfig::Appearances.size();
+        nRen     = EpicBossConfig::Renames.size();
+        nTypes   = EpicBossConfig::CreatureTypes.size();
+        nBlockAI = EpicBossConfig::BlockNativeAICreatures.size();
+    }
+
+    char const* rotStr = (rotMode == 0) ? "Fixed" : ((rotMode == 1) ? "Per-Instance" : ((rotMode == 2) ? "Daily" : "Weekly"));
+
+    handler->PSendSysMessage("--- Epic Bosses Module Info ---");
+    handler->PSendSysMessage("Status: {} | Immunities: {} | V.ElemStrip: {} (Mask {}) | T.ElemStrip: {} (Mask {})",
+        modOn ? "ENABLED" : "DISABLED", immOn ? "ON" : "OFF",
+        vElem ? "ON" : "OFF", vMask, tElem ? "ON" : "OFF", tMask);
+    handler->PSendSysMessage("Affixes -> {} | Mode: {} ({}) | Dun: {} | Raid: {} | OW: {}",
+        afxOn ? "ON" : "OFF", rotStr, afxCount,
+        afxDun ? "YES" : "NO", afxRaid ? "YES" : "NO", afxOW ? "YES" : "NO");
+
+    if (player && player->FindMap())
+    {
+        bool act = false, excl = false, cust = false;
+        std::string src;
+        uint8 mask = ResolveMapAffixMask(player->FindMap(), act, excl, cust, src);
+        handler->PSendSysMessage("Current Zone Affixes -> {} [{}]",
+            act ? FormatAffixMaskNames(mask) : (excl ? "Excluded Map" : "Inactive Here"), src);
+    }
+
+    handler->PSendSysMessage("Configured Entries -> Auras: {} | Spells: {} | Appearances: {} | Renames: {} | Types: {} | BlockAI: {}",
+        nAuras, nSpells, nApp, nRen, nTypes, nBlockAI);
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleStatusCommand(ChatHandler* handler)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature)
+    {
+        handler->PSendSysMessage("You must select a creature.");
+        return false;
+    }
+
+    CreatureTemplate const* cInfo = creature->GetCreatureTemplate();
+    if (!cInfo)
+        return false;
+
+    uint64 guid = creature->GetGUID().GetRawValue();
+    bool isBoss = IsCreatureBossForEpicBosses(creature, cInfo);
+
+    uint8 bolStacks = 0;
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        auto it = EpicBossConfig::CreatureBolsteringStacks.find(guid);
+        if (it != EpicBossConfig::CreatureBolsteringStacks.end())
+            bolStacks = it->second;
+    }
+
+    bool act = false, excl = false, cust = false;
+    std::string src;
+    uint8 mask = ResolveMapAffixMask(creature->FindMap(), act, excl, cust, src);
+
+    handler->PSendSysMessage("--- Epic Bosses Target Status ---");
+    handler->PSendSysMessage("Name: {} (Entry: {} | DiffEntry: {} | Exp: {} | Boss: {} | Type: {})",
+        creature->GetName(), creature->GetEntry(), cInfo->Entry,
+        static_cast<uint32>(cInfo->expansion), isBoss ? "YES" : "NO", static_cast<uint32>(cInfo->type));
+    handler->PSendSysMessage("Zone Affixes: {} [{}] | Bolstering Stacks: {}",
+        act ? FormatAffixMaskNames(mask) : "Inactive", src, static_cast<uint32>(bolStacks));
+
+    if (Player* caller = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+        if (IsAddonSubscriber(caller))
+            SendAddonTargetSync(caller, creature);
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleSyncCommand(ChatHandler* handler, Optional<std::string> subArg)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+    if (!player)
+        return true;
+
+    bool targetOnly = subArg && (ToLowerCopy(*subArg) == "target");
+    Creature* selected = handler->getSelectedCreature();
+    RegisterAddonSubscriber(player, selected, targetOnly);
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleToggleCommand(ChatHandler* handler)
+{
+    bool newState = false;
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        EpicBossConfig::Enable = !EpicBossConfig::Enable;
+        newState = EpicBossConfig::Enable;
+    }
+
+    ApplyOrRevertRAMCreatureTemplateOverrides();
+    EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+    BroadcastAddonStateToAll();
+    handler->PSendSysMessage("Epic Bosses is now: {}", newState ? "ENABLED" : "DISABLED");
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleSetCommand(ChatHandler* handler, Optional<std::string> keyArg, Optional<std::string> valArg)
+{
+    if (!keyArg)
+    {
+        handler->PSendSysMessage("Usage: .epicbosses set <key> [value]");
+        handler->PSendSysMessage("Subsystems: auras, sounds, shake, transmog, yells, weather, spells, aggroreset, appearance, rename, creaturetype, blockai");
+        handler->PSendSysMessage("Immunities: immunities, vstun, vsilence, vcc, vmove, vdisarm, velem, velemnonboss, velemmask, telem, telemnonboss, telemmask");
+        handler->PSendSysMessage("Affixes: affixes, affixdungeons, affixraids, affixoverworld, affixannounce, affixrotation (0-3), affixcount (1-4)");
+        handler->PSendSysMessage("Affix Values: fortdmg, fortred, tyrdmg, tyrred, raghp, ragdmg, bolrad, boldmg, bolred, bolmax, vamppct, vampcap, necpct, necmax, necdur, sangrad, sangheal, sangdmg, volsec, voldmg");
+        return true;
+    }
+
+    std::string key = ToLowerCopy(TrimString(*keyArg));
+    std::string valStr = valArg ? TrimString(*valArg) : "";
+    std::string valLower = ToLowerCopy(valStr);
+
+    auto parseBool = [&](bool current, bool& outVal) -> bool
+    {
+        if (valLower.empty() || valLower == "toggle") { outVal = !current; return true; }
+        if (valLower == "1" || valLower == "on" || valLower == "true" || valLower == "yes") { outVal = true; return true; }
+        if (valLower == "0" || valLower == "off" || valLower == "false" || valLower == "no") { outVal = false; return true; }
+        return false;
+    };
+
+    auto parseUInt = [&](uint32 minV, uint32 maxV, uint32& outVal) -> bool
+    {
+        if (valStr.empty()) return false;
+        try
+        {
+            unsigned long parsed = std::stoul(valStr);
+            outVal = std::clamp<uint32>(static_cast<uint32>(parsed), minV, maxV);
+            return true;
+        }
+        catch (...) { return false; }
+    };
+
+    bool needsTemplateRefresh = false;
+    bool needsRevisionBump = false;
+    std::string msg;
+
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+
+        auto toggleBool = [&](bool& field, char const* label, bool bumpRev, bool tplRefresh) -> bool
+        {
+            bool b = false;
+            if (!parseBool(field, b)) { handler->PSendSysMessage("Expected on/off/toggle."); return false; }
+            field = b;
+            needsRevisionBump = bumpRev;
+            needsTemplateRefresh = tplRefresh;
+            msg = std::string(label) + " is now " + (b ? "ON" : "OFF");
+            return true;
+        };
+
+        auto setUInt = [&](uint32& field, uint32 minV, uint32 maxV, char const* label, bool bumpRev, bool tplRefresh) -> bool
+        {
+            uint32 v = field;
+            if (!parseUInt(minV, maxV, v)) { handler->PSendSysMessage("Invalid value (expected {}-{}).", minV, maxV); return false; }
+            field = v;
+            needsRevisionBump = bumpRev;
+            needsTemplateRefresh = tplRefresh;
+            msg = std::string(label) + " set to " + std::to_string(v);
+            return true;
+        };
+
+        bool ok = false;
+        if (key == "auras")              ok = toggleBool(EpicBossConfig::AurasEnable, "Auras", true, false);
+        else if (key == "sounds")        ok = toggleBool(EpicBossConfig::SoundsEnable, "Sounds", false, false);
+        else if (key == "shake")         ok = toggleBool(EpicBossConfig::CameraShakeEnable, "CameraShake", false, false);
+        else if (key == "transmog")      ok = toggleBool(EpicBossConfig::TransmogEnable, "Transmog", false, false);
+        else if (key == "yells")         ok = toggleBool(EpicBossConfig::YellsEnable, "Yells", false, false);
+        else if (key == "weather")       ok = toggleBool(EpicBossConfig::WeatherEnable, "Weather", false, false);
+        else if (key == "spells")        ok = toggleBool(EpicBossConfig::SpellsEnable, "Spells", true, false);
+        else if (key == "aggroreset")    ok = toggleBool(EpicBossConfig::AggroResetEnable, "AggroReset", true, false);
+        else if (key == "appearance")    ok = toggleBool(EpicBossConfig::AppearanceEnable, "Appearance", true, false);
+        else if (key == "rename")        ok = toggleBool(EpicBossConfig::RenameEnable, "Rename", true, true);
+        else if (key == "creaturetype")  ok = toggleBool(EpicBossConfig::CreatureTypeEnable, "CreatureType", true, true);
+        else if (key == "blockai")       ok = toggleBool(EpicBossConfig::BlockNativeAIEnable, "BlockNativeAI", true, false);
+        else if (key == "immunities")    ok = toggleBool(EpicBossConfig::ImmunitiesEnable, "Immunities", true, true);
+        else if (key == "vstun")         ok = toggleBool(EpicBossConfig::VanillaBossStunImmunity, "Vanilla.Stun", true, false);
+        else if (key == "vsilence")      ok = toggleBool(EpicBossConfig::VanillaBossSilenceInterruptImmunity, "Vanilla.SilenceInterrupt", true, false);
+        else if (key == "vcc")           ok = toggleBool(EpicBossConfig::VanillaBossCrowdControlImmunity, "Vanilla.CrowdControl", true, false);
+        else if (key == "vmove")         ok = toggleBool(EpicBossConfig::VanillaBossMovementImmunity, "Vanilla.Movement", true, false);
+        else if (key == "vdisarm")       ok = toggleBool(EpicBossConfig::VanillaBossDisarmImmunity, "Vanilla.Disarm", true, false);
+        else if (key == "velem")         ok = toggleBool(EpicBossConfig::VanillaRemoveElementalImmunities, "Vanilla.RemoveElementalImmunities", true, true);
+        else if (key == "velemnonboss")  ok = toggleBool(EpicBossConfig::VanillaRemoveElementalImmunitiesAffectNonBosses, "Vanilla.Elem.AffectNonBosses", true, true);
+        else if (key == "velemmask")     ok = setUInt(EpicBossConfig::VanillaElementalImmunitySchoolMask, 0u, 127u, "Vanilla.Elem.SchoolMask", true, true);
+        else if (key == "telem")         ok = toggleBool(EpicBossConfig::TBCRemoveElementalImmunities, "TBC.RemoveElementalImmunities", true, true);
+        else if (key == "telemnonboss")  ok = toggleBool(EpicBossConfig::TBCRemoveElementalImmunitiesAffectNonBosses, "TBC.Elem.AffectNonBosses", true, true);
+        else if (key == "telemmask")     ok = setUInt(EpicBossConfig::TBCElementalImmunitySchoolMask, 0u, 127u, "TBC.Elem.SchoolMask", true, true);
+        else if (key == "affixes")       ok = toggleBool(EpicBossConfig::AffixesEnable, "Affixes.Enable", false, false);
+        else if (key == "affixdungeons") ok = toggleBool(EpicBossConfig::AffixAffectDungeons, "Affixes.AffectDungeons", false, false);
+        else if (key == "affixraids")    ok = toggleBool(EpicBossConfig::AffixAffectRaids, "Affixes.AffectRaids", false, false);
+        else if (key == "affixoverworld") ok = toggleBool(EpicBossConfig::AffixAffectOverworld, "Affixes.AffectOverworld", false, false);
+        else if (key == "affixannounce") ok = toggleBool(EpicBossConfig::AffixAnnounceOnEnter, "Affixes.AnnounceOnEnter", false, false);
+        else if (key == "affixrotation") ok = setUInt(EpicBossConfig::AffixRotationMode, 0u, 3u, "Affixes.RotationMode", false, false);
+        else if (key == "affixcount")    ok = setUInt(EpicBossConfig::AffixCount, 1u, 4u, "Affixes.Count", false, false);
+        else if (key == "fortdmg")       ok = setUInt(EpicBossConfig::AffixFortifiedDmgPct, 0u, 200u, "Fortified.DmgPct", false, false);
+        else if (key == "fortred")       ok = setUInt(EpicBossConfig::AffixFortifiedRedPct, 0u, 80u, "Fortified.RedPct", false, false);
+        else if (key == "tyrdmg")        ok = setUInt(EpicBossConfig::AffixTyrannicalDmgPct, 0u, 200u, "Tyrannical.DmgPct", false, false);
+        else if (key == "tyrred")        ok = setUInt(EpicBossConfig::AffixTyrannicalRedPct, 0u, 80u, "Tyrannical.RedPct", false, false);
+        else if (key == "raghp")         ok = setUInt(EpicBossConfig::AffixRagingHpPct, 5u, 95u, "Raging.HpPct", false, false);
+        else if (key == "ragdmg")        ok = setUInt(EpicBossConfig::AffixRagingDmgPct, 0u, 200u, "Raging.DmgPct", false, false);
+        else if (key == "bolrad")        ok = setUInt(EpicBossConfig::AffixBolsteringRadius, 5u, 100u, "Bolstering.Radius", false, false);
+        else if (key == "boldmg")        ok = setUInt(EpicBossConfig::AffixBolsteringDmgPct, 0u, 100u, "Bolstering.DmgPct", false, false);
+        else if (key == "bolred")        ok = setUInt(EpicBossConfig::AffixBolsteringRedPct, 0u, 50u, "Bolstering.RedPct", false, false);
+        else if (key == "bolmax")        ok = setUInt(EpicBossConfig::AffixBolsteringMaxStacks, 1u, 20u, "Bolstering.MaxStacks", false, false);
+        else if (key == "vamppct")       ok = setUInt(EpicBossConfig::AffixVampiricHealPct, 0u, 200u, "Vampiric.HealPct", false, false);
+        else if (key == "vampcap")       ok = setUInt(EpicBossConfig::AffixVampiricCapPct, 1u, 50u, "Vampiric.CapPct", false, false);
+        else if (key == "necpct")        ok = setUInt(EpicBossConfig::AffixNecroticPctPerStack, 1u, 25u, "Necrotic.PctPerStack", false, false);
+        else if (key == "necmax")        ok = setUInt(EpicBossConfig::AffixNecroticMaxStacks, 1u, 50u, "Necrotic.MaxStacks", false, false);
+        else if (key == "necdur")        ok = setUInt(EpicBossConfig::AffixNecroticDurationSec, 2u, 30u, "Necrotic.DurationSec", false, false);
+        else if (key == "sangrad")       ok = setUInt(EpicBossConfig::AffixSanguineRadius, 3u, 40u, "Sanguine.Radius", false, false);
+        else if (key == "sangheal")      ok = setUInt(EpicBossConfig::AffixSanguineHealPct, 0u, 50u, "Sanguine.HealPct", false, false);
+        else if (key == "sangdmg")       ok = setUInt(EpicBossConfig::AffixSanguineDmgPct, 0u, 50u, "Sanguine.DmgPct", false, false);
+        else if (key == "volsec")        ok = setUInt(EpicBossConfig::AffixVolcanicIntervalSec, 3u, 60u, "Volcanic.IntervalSec", false, false);
+        else if (key == "voldmg")        ok = setUInt(EpicBossConfig::AffixVolcanicDmgPct, 1u, 50u, "Volcanic.DmgPct", false, false);
+        else
+        {
+            handler->PSendSysMessage("Unknown setting '{}'. Run '.epicbosses set' to list all keys.", key);
+            return false;
+        }
+
+        if (!ok)
+            return false;
+    }
+
+    if (needsTemplateRefresh)
+        ApplyOrRevertRAMCreatureTemplateOverrides();
+    if (needsRevisionBump)
+        EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+
+    handler->PSendSysMessage("Epic Bosses: {}", msg);
+    BroadcastAddonStateToAll();
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleAffixListCommand(ChatHandler* handler)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+    handler->PSendSysMessage("--- Epic Bosses Affixes ---");
+    handler->PSendSysMessage("Available: fortified, tyrannical, raging, bolstering, vampiric, necrotic, sanguine, volcanic");
+    if (player && player->FindMap())
+    {
+        bool act = false, excl = false, cust = false;
+        std::string src;
+        uint8 mask = ResolveMapAffixMask(player->FindMap(), act, excl, cust, src);
+        handler->PSendSysMessage("Active Here: {} [{}]", act ? FormatAffixMaskNames(mask) : "Inactive", src);
+    }
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleAffixSetCommand(ChatHandler* handler, Optional<Acore::ChatCommands::Tail> listArg)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+    if (!player || !player->FindMap())
+        return false;
+
+    if (!listArg)
+    {
+        handler->PSendSysMessage("Usage: .epicbosses affix set <affix1,affix2,...|none|all>");
+        return true;
+    }
+
+    uint8 mask = ParseAffixListToMask(std::string(*listArg));
+    uint32 instId = player->FindMap()->GetInstanceId();
+
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::InstanceAffixOverrides[instId] = mask;
+    }
+
+    if (mask != 0)
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (!EpicBossConfig::AffixesEnable)
+            EpicBossConfig::AffixesEnable = true;
+    }
+
+    handler->PSendSysMessage("Epic Bosses: Active affixes here set to: {}", FormatAffixMaskNames(mask));
+    BroadcastAddonStateToAll();
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleAffixToggleCommand(ChatHandler* handler, Optional<std::string> affixArg)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+    if (!player || !player->FindMap())
+        return false;
+
+    if (!affixArg)
+    {
+        handler->PSendSysMessage("Usage: .epicbosses affix toggle <fortified|tyrannical|raging|bolstering|vampiric|necrotic|sanguine|volcanic>");
+        return true;
+    }
+
+    uint8 bit = ParseAffixNameToBit(*affixArg);
+    if (bit == 0)
+    {
+        handler->PSendSysMessage("Unknown affix '{}'.", *affixArg);
+        return false;
+    }
+
+    Map const* map = player->FindMap();
+    uint32 instId = map->GetInstanceId();
+
+    bool act = false, excl = false, cust = false;
+    std::string src;
+    uint8 currentMask = ResolveMapAffixMask(map, act, excl, cust, src);
+
+    if (!act)
+    {
+        uint8 newFixed = 0;
+        {
+            std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            EpicBossConfig::AffixFixedMask ^= bit;
+            newFixed = EpicBossConfig::AffixFixedMask;
+        }
+        handler->PSendSysMessage("Epic Bosses: Fixed affix list is now: {}", FormatAffixMaskNames(newFixed));
+        BroadcastAddonStateToAll();
+        return true;
+    }
+
+    uint8 newMask = currentMask ^ bit;
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::InstanceAffixOverrides[instId] = newMask;
+    }
+
+    handler->PSendSysMessage("Epic Bosses: Active affixes here: {}", FormatAffixMaskNames(newMask));
+    BroadcastAddonStateToAll();
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleAffixRerollCommand(ChatHandler* handler, Optional<uint32> countArg)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+    if (!player || !player->FindMap())
+        return false;
+
+    uint8 poolMask = 0xFF;
+    uint32 count = 2;
+    {
+        std::shared_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        poolMask = EpicBossConfig::AffixPoolMask;
+        count = countArg ? std::clamp<uint32>(*countArg, 1u, 4u) : EpicBossConfig::AffixCount;
+    }
+
+    uint8 rolled = RollAffixesFromPool(poolMask, count, 0);
+    uint32 instId = player->FindMap()->GetInstanceId();
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::InstanceAffixOverrides[instId] = rolled;
+    }
+
+    handler->PSendSysMessage("Epic Bosses: Rerolled affixes here -> {}", FormatAffixMaskNames(rolled));
+    BroadcastAddonStateToAll();
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleAffixClearCommand(ChatHandler* handler)
+{
+    Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+    if (!player || !player->FindMap())
+        return false;
+
+    uint32 instId = player->FindMap()->GetInstanceId();
+    {
+        std::lock_guard<std::mutex> lock(EpicBossConfig::AffixRuntimeMutex);
+        EpicBossConfig::InstanceAffixOverrides.erase(instId);
+        EpicBossConfig::InstanceAffixRolled.erase(instId);
+    }
+
+    handler->PSendSysMessage("Epic Bosses: Cleared custom affix override for this zone/instance.");
+    BroadcastAddonStateToAll();
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleTargetAuraCommand(ChatHandler* handler, Optional<uint32> spellIdArg)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature) { handler->PSendSysMessage("Select a creature first."); return false; }
+
+    uint32 entry = creature->GetEntry();
+    uint32 newSpell = spellIdArg ? *spellIdArg : 0u;
+    uint32 oldSpell = 0u;
+
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        auto it = EpicBossConfig::Auras.find(entry);
+        if (it != EpicBossConfig::Auras.end())
+            oldSpell = it->second;
+
+        if (newSpell > 0)
+        {
+            EpicBossConfig::AurasEnable = true;
+            EpicBossConfig::Auras[entry] = newSpell;
+        }
+        else
+        {
+            EpicBossConfig::Auras.erase(entry);
+        }
+    }
+
+    if (oldSpell > 0 && oldSpell != newSpell)
+        creature->RemoveAurasDueToSpell(oldSpell);
+    if (newSpell > 0 && !creature->HasAura(newSpell))
+        creature->CastSpell(creature, newSpell, true);
+
+    EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+    handler->PSendSysMessage("Epic Bosses: Entry {} cosmetic aura {}.", entry, newSpell > 0 ? ("set to " + std::to_string(newSpell)) : "cleared");
+    if (Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+    {
+        SendAddonStateSync(p);
+        SendAddonTargetSync(p, creature);
+    }
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleTargetAppearanceCommand(ChatHandler* handler, Optional<std::string> modelArg, Optional<float> scaleArg)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature) { handler->PSendSysMessage("Select a creature first."); return false; }
+
+    uint32 entry = creature->GetEntry();
+    if (!modelArg || ToLowerCopy(TrimString(*modelArg)) == "clear" || ToLowerCopy(TrimString(*modelArg)) == "reset")
+    {
+        {
+            std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            EpicBossConfig::Appearances.erase(entry);
+        }
+        EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+        ApplyOrRevertCreatureRPState(creature, true);
+        handler->PSendSysMessage("Epic Bosses: Cleared live appearance override on Entry {}.", entry);
+    }
+    else
+    {
+        std::string tok = TrimString(*modelArg);
+        AppearanceData data;
+        try
+        {
+            if (tok[0] == 'e' || tok[0] == 'E')
+            {
+                data.IsCreatureEntry = true;
+                data.TargetID = static_cast<uint32>(std::stoul(tok.substr(1)));
+            }
+            else
+            {
+                data.IsCreatureEntry = false;
+                data.TargetID = static_cast<uint32>(std::stoul(tok));
+            }
+        }
+        catch (...)
+        {
+            handler->PSendSysMessage("Invalid model token '{}'. Use DisplayID, eEntryID, 0, or clear.", tok);
+            return false;
+        }
+        data.Scale = scaleArg ? std::clamp(*scaleArg, 0.0f, 15.0f) : 0.0f;
+
+        {
+            std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            EpicBossConfig::AppearanceEnable = true;
+            EpicBossConfig::Appearances[entry] = data;
+        }
+        EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+        ApplyOrRevertCreatureRPState(creature, true);
+        EnsureRPSyncEventAttached(creature);
+        handler->PSendSysMessage("Epic Bosses: Updated live appearance on Entry {} (Target={}, Scale={:.2f}).", entry, tok, data.Scale);
+    }
+
+    if (Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+    {
+        SendAddonStateSync(p);
+        SendAddonTargetSync(p, creature);
+    }
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleTargetRenameCommand(ChatHandler* handler, Optional<Acore::ChatCommands::Tail> textArg)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature) { handler->PSendSysMessage("Select a creature first."); return false; }
+
+    uint32 entry = creature->GetEntry();
+    std::string raw = textArg ? TrimString(std::string(*textArg)) : "";
+    std::string low = ToLowerCopy(raw);
+
+    if (raw.empty() || low == "clear" || low == "reset")
+    {
+        {
+            std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            EpicBossConfig::Renames.erase(entry);
+        }
+        ApplyOrRevertRAMCreatureTemplateOverrides();
+        EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+        ApplyOrRevertCreatureRPState(creature, true);
+        handler->PSendSysMessage("Epic Bosses: Restored original name on Entry {}.", entry);
+    }
+    else
+    {
+        RenameData data;
+        size_t pipe = raw.find('|');
+        if (pipe != std::string::npos)
+        {
+            data.Name = TrimString(raw.substr(0, pipe));
+            data.SubName = TrimString(raw.substr(pipe + 1));
+            data.HasCustomSubName = true;
+        }
+        else
+        {
+            data.Name = raw;
+            data.HasCustomSubName = false;
+        }
+
+        {
+            std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+            EpicBossConfig::RenameEnable = true;
+            EpicBossConfig::Renames[entry] = data;
+        }
+        ApplyOrRevertRAMCreatureTemplateOverrides();
+        EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+        ApplyOrRevertCreatureRPState(creature, true);
+        EnsureRPSyncEventAttached(creature);
+        handler->PSendSysMessage("Epic Bosses: Renamed Entry {} in RAM to '{}'.", entry, data.Name);
+    }
+
+    if (Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+    {
+        SendAddonStateSync(p);
+        SendAddonTargetSync(p, creature);
+    }
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleTargetTypeCommand(ChatHandler* handler, Optional<uint32> typeIdArg)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature) { handler->PSendSysMessage("Select a creature first."); return false; }
+
+    uint32 entry = creature->GetEntry();
+    uint32 typeId = typeIdArg ? *typeIdArg : 0u;
+
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        if (typeId >= 1u && typeId <= 13u)
+        {
+            EpicBossConfig::CreatureTypeEnable = true;
+            EpicBossConfig::CreatureTypes[entry] = typeId;
+        }
+        else
+        {
+            EpicBossConfig::CreatureTypes.erase(entry);
+        }
+    }
+
+    ApplyOrRevertRAMCreatureTemplateOverrides();
+    EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+    ApplyOrRevertCreatureRPState(creature, true);
+    EnsureRPSyncEventAttached(creature);
+    handler->PSendSysMessage("Epic Bosses: Entry {} CreatureType {}.", entry, (typeId >= 1 && typeId <= 13) ? ("set to " + std::to_string(typeId)) : "restored");
+
+    if (Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+    {
+        SendAddonStateSync(p);
+        SendAddonTargetSync(p, creature);
+    }
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleTargetBlockAICommand(ChatHandler* handler, Optional<std::string> stateArg)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature) { handler->PSendSysMessage("Select a creature first."); return false; }
+
+    uint32 entry = creature->GetEntry();
+    bool newState = false;
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        bool cur = (EpicBossConfig::BlockNativeAICreatures.count(entry) > 0);
+        if (stateArg)
+        {
+            std::string a = ToLowerCopy(TrimString(*stateArg));
+            newState = (a == "1" || a == "on" || a == "true");
+        }
+        else
+        {
+            newState = !cur;
+        }
+
+        if (newState)
+        {
+            EpicBossConfig::BlockNativeAIEnable = true;
+            EpicBossConfig::BlockNativeAICreatures.insert(entry);
+        }
+        else
+        {
+            EpicBossConfig::BlockNativeAICreatures.erase(entry);
+        }
+    }
+
+    EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+    ApplyOrRevertCreatureRPState(creature, true);
+    EnsureRPSyncEventAttached(creature);
+    handler->PSendSysMessage("Epic Bosses: BlockNativeAI for Entry {} is now {} (takes effect out of combat).", entry, newState ? "ON" : "OFF");
+
+    if (Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+    {
+        SendAddonStateSync(p);
+        SendAddonTargetSync(p, creature);
+    }
+    return true;
+}
+
+bool epic_bosses_commandscript::HandleTargetClearCommand(ChatHandler* handler)
+{
+    Creature* creature = handler->getSelectedCreature();
+    if (!creature) { handler->PSendSysMessage("Select a creature first."); return false; }
+
+    uint32 entry = creature->GetEntry();
+    uint32 oldAura = 0u;
+    {
+        std::unique_lock<std::shared_mutex> configLock(EpicBossConfig::ConfigMutex);
+        auto itA = EpicBossConfig::Auras.find(entry);
+        if (itA != EpicBossConfig::Auras.end())
+        {
+            oldAura = itA->second;
+            EpicBossConfig::Auras.erase(itA);
+        }
+        EpicBossConfig::Appearances.erase(entry);
+        EpicBossConfig::Renames.erase(entry);
+        EpicBossConfig::CreatureTypes.erase(entry);
+        EpicBossConfig::BlockNativeAICreatures.erase(entry);
+    }
+
+    if (oldAura > 0)
+        creature->RemoveAurasDueToSpell(oldAura);
+
+    ApplyOrRevertRAMCreatureTemplateOverrides();
+    EpicBossConfig::ConfigRevision.fetch_add(1, std::memory_order_release);
+    ApplyOrRevertCreatureRPState(creature, true);
+    handler->PSendSysMessage("Epic Bosses: Cleared all live RP overrides on Entry {}.", entry);
+
+    if (Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
+    {
+        SendAddonStateSync(p);
+        SendAddonTargetSync(p, creature);
+    }
+    return true;
+}
+
 void AddSC_mod_epic_bosses()
 {
     new Epic_Bosses_WorldScript();
     new Epic_Bosses_CreatureScript();
     new Epic_Bosses_UnitScript();
     new Epic_Bosses_PlayerScript();
+    new epic_bosses_commandscript();
 }
