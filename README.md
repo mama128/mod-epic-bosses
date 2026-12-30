@@ -8,11 +8,11 @@ Entirely driven by its configuration file and live in-game controls (requiring n
 
 It also ships with an **optional (but strongly recommended) lightweight Lua client addon (`addons/EpicBossesUI/`)** that syncs in real time via `CHAT_MSG_ADDON` (prefix `EBS`, **zero packets sent to Playerbots**) to provide a **5-tab Control Panel (`/eboss`)**, live RAM tuning of all 8 affixes and all 13 subsystems without editing `.conf`, a **real-time Target Inspector & live RAM RP Editor**, a movable **Floating Affix & Boss HUD** (with live **Necrotic** stack tracking), instance affix entry banners, combat alerts, subtle creature tooltips, and a native **Interface → AddOns** options panel.
 
-> **Want to scale enemy levels, stats, quest XP, and loot money across Vanilla, TBC, and WotLK?** Check out **[mod-global-scaling](https://github.com/mama128/mod-global-scaling)**.
+> **Want to scale enemy levels, stats, quest XP, and loot money across Vanilla, TBC, and WotLK (with Overworld promotion & an optional live-tuning UI addon)?** Check out **[mod-global-scaling](https://github.com/mama128/mod-global-scaling)**.
 >
-> **Want scaled creatures, dungeons, raids, quests, and chests to also drop level-appropriate equipment?** Check out **[mod-global-scaling-loot](https://github.com/mama128/mod-global-scaling-loot)**.
+> **Want scaled creatures, dungeons, raids, quests, and chests to also drop level-appropriate equipment (with optional Personal Loot, boss emblems & UI addon)?** Check out **[mod-global-scaling-loot](https://github.com/mama128/mod-global-scaling-loot)**.
 >
-> **Want to rebalance classes, spells, talents, glyphs, procs, SP/AP coefficients, and pets live via `.ini` files (with an optional tooltip addon)?** Check out **[mod-class-balancing](https://github.com/mama128/mod-class-balancing)**.
+> **Want to rebalance classes, spells, talents, glyphs, procs, SP/AP coefficients, and pets live via `.ini` files (with an optional live tooltip addon)?** Check out **[mod-class-balancing](https://github.com/mama128/mod-class-balancing)**.
 
 > 📋 **Recent Changes:** See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
