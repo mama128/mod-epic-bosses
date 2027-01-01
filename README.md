@@ -439,3 +439,16 @@ To edit persistent defaults or revert all RAM-only experiments:
 - Backwards-compatible with `v1.x` configs: pull the updated `src/EpicBosses.hpp` and `src/EpicBosses.cpp` and recompile `worldserver`.
 - Copy sections `14. Companion Client Addon Sync` (`EpicBosses.AddonSync = 1`) and `15. Dungeon & Raid Affixes` (`EpicBosses.Affixes.*`) from `conf/mod_epic_bosses.conf.dist` into your active `configs/modules/mod_epic_bosses.conf` (affixes default to disabled `0` so existing servers keep identical balance until enabled).
 - Copy `addons/EpicBossesUI/` into `<WoW_3.3.5a>/Interface/AddOns/EpicBossesUI/` to enable the companion UI.
+
+---
+
+## Compatibility & License
+
+- **Core:** AzerothCore WotLK 3.3.5a (build `12340`)
+- **Footprint:** 100% RAM-only — zero core patches, zero SQL writes, zero client DBC/MPQ edits (all affixes, immunities, RP overrides, and AI swaps revert cleanly via `.reload config`)
+- **Client Addon:** Optional `EpicBossesUI` (`CHAT_MSG_ADDON`, prefix `EBS`, zero packets sent to Playerbots); 100% functional server-side without the addon
+- **Compatible Modules & Playstyles:**
+  - Full ecosystem synergy (zero hard C++ dependencies): [`mod-global-scaling`](https://github.com/mama128/mod-global-scaling) (*Fortified*/*Tyrannical* use damage reduction hooks instead of altering `MaxHealth`), [`mod-global-scaling-loot`](https://github.com/mama128/mod-global-scaling-loot), [`mod-global-scaling-objectives`](https://github.com/mama128/mod-global-scaling-objectives) (distinct Overworld vs. Instance affix pools), and [`mod-class-balancing`](https://github.com/mama128/mod-class-balancing)
+  - `mod-playerbots`, solo play, and group/raid play
+- **License:** [GNU AGPL v3](https://www.gnu.org/licenses/agpl-3.0.en.html)
+
