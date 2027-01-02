@@ -14,7 +14,7 @@ EpicBosses.Auras.Enable = 1
 # Ragefire Chasm Bosses:
 # - Oggleflint (11517) : Enrage visual (23511)
 # - Jergosh (11518) : Shadowform (16567)
-# - Bazzalan (11519) : Green Poison Aura (33902)
+# - Bazzalan (11519) : Green Poison Aura (22577)
 # - Taragaman (11520) : Intense Fire Aura (46231)
 EpicBosses.Auras = ""
 
@@ -32,12 +32,22 @@ EpicBosses.Sounds.Enable = 1
 EpicBosses.Sounds = ""
 
 # ==============================================================================
-# 3. CAMERA SHAKES
+# 3. DUAL-LAYER CAMERA SHAKES (NATIVE SMSG_CAMERA_SHAKE + ADDON WORLDFRAME SHAKE)
 # ==============================================================================
-EpicBosses.CameraShake.Enable = 1
-# Shakes the screen of players around the boss upon pulling (Aggro).
+# Sends repeated native SMSG_CAMERA_SHAKE pulses AND a smooth damped WorldFrame
+# camera shake packet to EpicBossesUI clients (zero packets sent to Playerbots).
+# IntensityPct : 10..300% amplitude scale
+# DurationMs   : 300..5000 ms shake duration
+# Pulses       : 1..5 native SMSG_CAMERA_SHAKE pulses (350ms spacing)
+# Events       : Bitmask: 1=Aggro, 2=Transmog/Phase, 4=Death (default 3 = Aggro+Phase)
+# AllBosses    : 1 = auto-apply epic shake on all Dungeon/Raid/World bosses
+EpicBosses.CameraShake.Enable       = 1
+EpicBosses.CameraShake.IntensityPct = 100
+EpicBosses.CameraShake.DurationMs   = 1200
+EpicBosses.CameraShake.Pulses       = 2
+EpicBosses.CameraShake.Events       = 3
+EpicBosses.CameraShake.AllBosses    = 0
 # Format: "CreatureID ShakeType(1 to 65)" (65 = Heavy shake)
-# Ragefire Chasm Bosses:
 EpicBosses.CameraShake = ""
 
 # ==============================================================================
@@ -63,13 +73,23 @@ EpicBosses.Yells.Enable = 1
 EpicBosses.Yells = ""
 
 # ==============================================================================
-# 6. WEATHER MANIPULATION (SKYBOX)
+# 6. SMOOTH WEATHER MANIPULATION (WEATHERVIBE-INSPIRED FADE-IN / FADE-OUT)
 # ==============================================================================
-EpicBosses.Weather.Enable = 1
-# Changes the zone weather when the boss is engaged.
-# NOTE: Weather only displays in outdoor instances (e.g., Zul'Gurub, AQ).
-# Format: "CreatureID WeatherType(1=Rain,2=Snow,3=Sandstorm) Intensity(0.1 to 1.0)"
-# Ragefire Chasm Bosses (Included for completeness):
+# Smoothly fades boss weather IN across stepped Light -> Medium -> Heavy tiers
+# on aggro and smoothly fades OUT to clear sky on boss death, evade, or despawn.
+# Works seamlessly with ActivateWeather = 1 in worldserver.conf (and mod-weather-vibe).
+# FadeInSec / FadeOutSec : 0..30s (0 = instant)
+# Steps                  : 1..12 stepped increments
+# IntensityPct           : 20..150% intensity multiplier (clamped 0.0001..0.9999)
+# Radius                 : 40..250 yd player radius
+EpicBosses.Weather.Enable       = 1
+EpicBosses.Weather.FadeInSec    = 6
+EpicBosses.Weather.FadeOutSec   = 8
+EpicBosses.Weather.Steps        = 5
+EpicBosses.Weather.IntensityPct = 100
+EpicBosses.Weather.Radius       = 120
+# NOTE: Weather only displays in outdoor zones/instances (e.g., Zul'Gurub, AQ, Overworld).
+# Format: "CreatureID WeatherType(1=Rain,2=Snow,3=Sandstorm,86=Thunders) Intensity(0.1 to 1.0)"
 EpicBosses.Weather = ""
 
 #--------------------------------------------------------------------------------------------------

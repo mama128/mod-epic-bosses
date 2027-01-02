@@ -124,10 +124,21 @@ public:
     static bool HandleAffixClearCommand(ChatHandler* handler);
 
     static bool HandleTargetAuraCommand(ChatHandler* handler, Optional<uint32> spellIdArg);
-    static bool HandleTargetAppearanceCommand(ChatHandler* handler, Optional<std::string> modelArg, Optional<float> scaleArg);
+    static bool HandleTargetAppearanceCommand(ChatHandler* handler, Optional<std::string> modelArg, Optional<float> scaleArg, Optional<uint32> weaponModeArg);
     static bool HandleTargetRenameCommand(ChatHandler* handler, Optional<Acore::ChatCommands::Tail> textArg);
     static bool HandleTargetTypeCommand(ChatHandler* handler, Optional<uint32> typeIdArg);
     static bool HandleTargetBlockAICommand(ChatHandler* handler, Optional<std::string> stateArg);
+    static bool HandleTargetWeatherCommand(ChatHandler* handler, Optional<uint32> typeArg, Optional<float> gradeArg);
+    static bool HandleTargetShakeCommand(ChatHandler* handler, Optional<uint32> shakeIdArg);
+    static bool HandleTargetSoundCommand(ChatHandler* handler, Optional<uint32> soundIdArg);
+    static bool HandleTargetYellCommand(ChatHandler* handler, Optional<Acore::ChatCommands::Tail> textArg);
+    static bool HandleTargetTransmogCommand(ChatHandler* handler, Optional<float> hpPctArg, Optional<uint32> displayIdArg);
+    static bool HandleTargetWeaponsCommand(ChatHandler* handler, Optional<uint32> mainHandArg, Optional<uint32> offHandArg, Optional<uint32> rangedArg);
+    static bool HandleTargetSpellCommand(ChatHandler* handler, Optional<std::string> spellOrClearArg, Optional<uint32> intervalMsArg, Optional<float> healthPctArg, Optional<uint32> targetTypeArg, Optional<uint32> emoteIdArg);
+    static bool HandleTargetAggroResetCommand(ChatHandler* handler, Optional<std::string> intervalOrClearArg, Optional<float> healthPctArg, Optional<uint32> switchRandomArg, Optional<uint32> emoteIdArg);
+    static bool HandleTargetForceBossCommand(ChatHandler* handler, Optional<std::string> stateArg);
+    static bool HandleTargetExcludeImmCommand(ChatHandler* handler, Optional<std::string> stateArg);
+    static bool HandleTargetExcludeElemCommand(ChatHandler* handler, Optional<std::string> stateArg);
     static bool HandleTargetClearCommand(ChatHandler* handler);
 };
 

@@ -4,6 +4,33 @@ All notable changes to **`mod-epic-bosses`** are documented in this file.
 
 ---
 
+## [v2.1.0] - 2027-01-02 — Smooth Weather & Dual-Layer Camera Shake FX, 7-Tab `EpicBossesUI`, Full Live RAM Target/Immunity/Pool Controls & Playerbot SFINAE Fix
+
+### Added
+- **Atmosphere FX — WeatherVibe-Inspired Smooth Weather (`EpicBosses.Weather.*`):**
+  - Boss weather smoothly ramps IN across stepped Light → Medium → Heavy tiers on aggro (`Weather.FadeInSec = 6`, `Steps = 5`, `IntensityPct = 100`, `Radius = 120 yd`) and smoothly fades OUT to clear sky (`WEATHER_STATE_FINE`) on boss death (`OnUnitDeath`), evade (`EpicBossWeatherMonitorEvent`), or despawn (`OnCreatureRemoveWorld`, `Weather.FadeOutSec = 8`).
+  - Automatically maps `.conf` shorthand (`1=Rain`, `2=Snow`, `3=Sandstorm`, `86=Thunders`) to native 3.3.5a `WeatherState` IDs (`3/4/5`, `6/7/8`, `22/41/42`), clamps non-fine grades strictly within `[0.0001, 0.9999]` with smooth client interpolation, and works seamlessly with `ActivateWeather = 1` in `worldserver.conf` (and alongside `mod-weather-vibe`).
+- **Dual-Layer Camera Shake (`EpicBosses.CameraShake.*`):**
+  - Combines repeated native WoW 3.3.5a `SMSG_CAMERA_SHAKE` pulses (`Pulses = 2`, `350 ms` spacing) with damped `SHAKE` packets driving smooth DirectX-9-safe inward-clamped `WorldFrame` camera shake in `EpicBossesUI`.
+  - Configurable `IntensityPct` (`10–300%`), `DurationMs` (`300–5000 ms`), `Pulses` (`1–5`), `Events` bitmask (`1=Aggro`, `2=Phase/Transmog`, `4=Boss Death`, default `3`), and `AllBosses` (`1` = auto-apply epic shake on every Dungeon/Raid/World Boss).
+- **Expanded Live RAM Commands (`.epicbosses set` & `.epicbosses target`):**
+  - Added Atmosphere FX keys (`weatherin`, `weatherout`, `weathersteps`, `weatherpct`, `weatherrad`, `shakepct`, `shakedur`, `shakepulses`, `shakeevents`, `shakeallbosses`), instant live tests (`testshake [pct]`, `testweather [1|2|3|86|0]`), `affixpool`, `affixfixed`, and `affixexcludemap` (toggle current Map ID exclusion live).
+  - Added live per-target RAM commands: `.epicbosses target weather`, `shake`, `sound`, `yell`, `transmog`, `weapons` (`WeaponMode = 3` custom MH/OH/Ranged ItemIDs), `spell` (add/clear custom combat spells), `aggroreset` (add/clear threat resets), `forceboss`, `excludeimm`, `excludeelem`, plus optional `[weaponMode]` on `target appearance`.
+- **Overhauled 7-Tab `EpicBossesUI` v2.1.0 (`540 × 560` — Zero Contractions, Zero Overflow):**
+  - **Affixes Tab:** Added **Quick Affix Presets** (`Boss Rush`, `Trash Chaos`, `Healer Test`, `All 8 Affixes`), **Exclude Current Map** toggle, and an interactive **Random Pool / Fixed List** configurator box.
+  - **Tuning Tab:** Rebuilt as an alternating shaded full-name table with generous `Apply` button spacing.
+  - **Systems Tab:** Full readable subsystem labels with hover tooltips and a Master Control & Shortcuts panel.
+  - **New Dedicated `Immunities` Tab (`/eboss immunities`):** Full-name Vanilla CC toggles, **interactive 7-school clickable buttons** (`Physical`, `Holy`, `Fire`, `Nature`, `Frost`, `Shadow`, `Arcane`) + presets for both **Vanilla** and **TBC Elemental Strip**, and live **Selected Target Immunity Overrides** (`Force Boss`, `Exclude CC`, `Exclude Elem`).
+  - **Expanded `Target RP` Tab (`/eboss target`):** Auto-fills live target FX via `TGTFX`, adds 7 quick Aura pills (`Fire`, `Frost`, `Shadow`, `Toxic`, `Arcane`, `Storm`, `Thorns`), Weapon Mode selector, Custom ItemID Weapons (`Main-Hand / Off-Hand / Ranged`), Weather, Camera Shake, Sound (`Play & Set`), Phase Transmog, Aggro Yell, Custom Combat Spells, and Threat Resets.
+  - **New Dedicated `FX Studio` Tab (`/eboss fx`):** Full server & client Smooth Weather + Camera Shake controls with 1-click **`Test Shake`**, cycling **`Test Weather Cycle`**, and **`Clear Sky`** buttons (synced via `FXCFG`).
+
+### Fixed & Improved
+- **100% Reversible & Level-Scaled Cosmetic Auras:** Tracked `AppliedAuraSpellId` inside `CreatureRPState` so toggling `Auras.Enable` off or removing an entry via `.reload config` immediately strips the aura from already-spawned creatures, and auto-scaled Rank-1 *Thorns* (`467`) and *Lightning Shield* (`324`) to creature level in both `Auras` and `Spells`. Replaced invalid 3.3.5a example Spell ID `33902` with `22577` in `mod_epic_bosses.conf.dist` and `README.md`.
+- **Portable SFINAE Playerbot Detection (`IsBotSessionSafe`):** Upgraded `IsLikelyBotPlayer()` to detect `IsHeadless()` / `IsBot()` across all AzerothCore / `mod-playerbots` forks and filtered bots out of `SendCreatureQueryOverrideToPlayer`, weather packets, and camera shake packets.
+- **MSVC `C1061`-Proof `HandleSetCommand`:** Refactored the `.epicbosses set` dispatcher into flat lookup tables (`boolOpts`, `uintOpts`) to prevent nested-block compiler limits.
+
+---
+
 ## [v2.0.0] - 2026-12-30 — Dungeon & Raid Affixes, Live RAM Control & Companion Addon (`EpicBossesUI`)
 
 ### Added

@@ -6,7 +6,7 @@
 
 Entirely driven by its configuration file and live in-game controls (requiring no recompilation or database edits), this module brings **Mythic+-inspired Dungeon & Raid Affixes**, visual/audio/atmospheric effects, **non-intrusive custom spell rotations with synchronized animations, threat/aggro resets, standardized TBC/WotLK Vanilla boss immunities, natural Vanilla & TBC elemental immunity neutralization, and full RAM-only RP encounter overhauls (constant model & weapon swaps, custom names/titles, creature type overrides, and native AI blocking)** to any creature (`EntryID`).
 
-It also ships with an **optional (but strongly recommended) lightweight Lua client addon (`addons/EpicBossesUI/`)** that syncs in real time via `CHAT_MSG_ADDON` (prefix `EBS`, **zero packets sent to Playerbots**) to provide a **5-tab Control Panel (`/eboss`)**, live RAM tuning of all 8 affixes and all 13 subsystems without editing `.conf`, a **real-time Target Inspector & live RAM RP Editor**, a movable **Floating Affix & Boss HUD** (with live **Necrotic** stack tracking), instance affix entry banners, combat alerts, subtle creature tooltips, and a native **Interface → AddOns** options panel.
+It also ships with an **optional (but strongly recommended) lightweight Lua client addon (`addons/EpicBossesUI/`)** that syncs in real time via `CHAT_MSG_ADDON` (prefix `EBS`, **zero packets sent to Playerbots**) to provide a spacious **7-tab Control Panel (`/eboss`)** (`Affixes`, `Tuning`, `Systems`, `Immunities`, `Target RP`, `FX Studio`, `Options`), live RAM tuning of all 8 affixes, rotation pools, all 12 subsystems, interactive 7-school Vanilla/TBC elemental strip, **Smooth Weather & Dual-Layer Camera Shake Studio**, a **real-time Target Inspector & complete RP/FX/Spells/Weapons/Threat Editor**, a movable **Floating Affix & Boss HUD** (with live **Necrotic** stack tracking), instance affix entry banners, combat alerts, subtle creature tooltips, and a native **Interface → AddOns** options panel.
 
 > **Want to scale enemy levels, stats, quest XP, and loot money across Vanilla, TBC, and WotLK (with Overworld promotion & an optional live-tuning UI addon)?** Check out **[mod-global-scaling](https://github.com/mama128/mod-global-scaling)**.
 >
@@ -63,7 +63,8 @@ Add dynamic, Mythic+-inspired combat affixes to **5-man Dungeons** (Vanilla, TBC
 
 Automatically applies a purely visual spell aura (`SpellID`) to the boss as soon as it spawns into the world (`OnCreatureAddWorld`) and re-applies it on combat pull if cleared by a reset.
 - **Format:** `"CreatureID SpellID, CreatureID2 SpellID2"`
-- **Examples (Ragefire Chasm):** Intense Fire Aura (`46231`) on Taragaman (`11520`), Shadowform (`16567`) on Jergosh (`11518`), or Green Poison Aura (`33902`) on Bazzalan (`11519`).
+- **100% Live Reversible & Auto-Scaled:** Tracked per GUID so disabling `Auras` or running `.reload config` removes applied auras cleanly, and Rank-1 *Thorns* (`467`) / *Lightning Shield* (`324`) auto-scale to the creature's level.
+- **Examples (Ragefire Chasm):** Intense Fire Aura (`46231`) on Taragaman (`11520`), Shadowform (`16567`) on Jergosh (`11518`), or Green Poison Aura (`22577`) on Bazzalan (`11519`).
 
 </details>
 
@@ -77,10 +78,11 @@ Plays a distance-based sound effect or voice line (`SoundID`) when the boss ente
 </details>
 
 <details>
-<summary><strong>4. Screen-Shaking Camera Effects (<code>EpicBosses.CameraShake</code>)</strong></summary>
+<summary><strong>4. Dual-Layer Screen-Shaking Camera Effects (<code>EpicBosses.CameraShake.*</code>) — Upgraded in v2.1.0</strong></summary>
 
-Shakes the screen of all players within a **100-yard radius** around the boss upon pull by sending the `SMSG_CAMERA_SHAKE` packet directly to nearby clients.
-- **Format:** `"CreatureID ShakeType, CreatureID2 ShakeType2"` (Shake IDs range from `1` to `65`, where `65` is a heavy earthquake shake).
+Combines repeated native WoW 3.3.5a `SMSG_CAMERA_SHAKE` pulses (`Pulses = 2`) with smooth DirectX-9-safe damped `WorldFrame` camera shake in `EpicBossesUI` for all human players within **100 yards** (zero packets to Playerbots).
+- **Configurable Triggers & Intensity:** Tune `IntensityPct` (`10–300%`), `DurationMs` (`300–5000 ms`), `Pulses` (`1–5`), `Events` bitmask (`1=Aggro`, `2=Phase/Transmog`, `4=Boss Death`, default `3`), and `AllBosses` (`1` = auto-apply epic shake to all Dungeon/Raid/World bosses) in `.conf` or live in `/eboss fx`.
+- **Per-Boss Format:** `"CreatureID ShakeType, CreatureID2 ShakeType2"` (Shake IDs `1`–`65`, where `65` is a heavy earthquake shake).
 
 </details>
 
@@ -102,11 +104,11 @@ The boss yells a custom red-text announcement phrase in universal chat upon bein
 </details>
 
 <details>
-<summary><strong>7. Localized Weather Manipulation (<code>EpicBosses.Weather</code>)</strong></summary>
+<summary><strong>7. Smooth Weather Manipulation (<code>EpicBosses.Weather.*</code>) — Upgraded in v2.1.0</strong></summary>
 
-Instantly changes the weather for all players within a **100-yard radius** when the boss is engaged by sending a direct `SMSG_WEATHER` packet to nearby players (bypassing the global `WeatherMgr` so only players fighting the boss are affected).
-- **Weather Types:** `0` = Fine/Clear, `1` = Rain, `2` = Snow, `3` = Sandstorm.
-- **Intensity:** `0.1` to `1.0`.
+WeatherVibe-inspired localized boss weather for human players within `Weather.Radius` (default `120 yd`, zero packets to Playerbots). Smoothly ramps IN across stepped Light → Medium → Heavy tiers on aggro (`FadeInSec = 6`, `Steps = 5`, `IntensityPct = 100`) and smoothly fades OUT back to clear sky on boss death, evade, or despawn (`FadeOutSec = 8`). Works seamlessly with `ActivateWeather = 1` in `worldserver.conf` and alongside `mod-weather-vibe`.
+- **Weather Types:** `1` = Rain (`3/4/5`), `2` = Snow (`6/7/8`), `3` = Sandstorm (`22/41/42`), `86` = Thunders.
+- **Intensity:** `0.1` to `1.0` (strictly clamped to `[0.0001, 0.9999]` with smooth client interpolation).
 - **Format:** `"CreatureID WeatherType Intensity, CreatureID2 WeatherType2 Intensity2"`
 - *(Note: Weather effects are rendered by the client in outdoor zones and open-sky instances such as Zul'Gurub or Ruins of Ahn'Qiraj).*
 
@@ -217,16 +219,18 @@ Replaces listed creatures' native C++ or SmartAI scripts in memory with a clean 
 
 ---
 
-## 🧩 Companion Client Addon (`EpicBossesUI`) — Optional & Recommended (New in v2.0.0)
+## 🧩 Companion Client Addon (`EpicBossesUI` v2.1.0) — Optional & Recommended
 
-While `mod-epic-bosses` is **100% plug-and-play server-side** and works even if players install nothing, **installing the included `EpicBossesUI` Lua addon (`addons/EpicBossesUI/`) is strongly recommended** to control affixes, tune parameters, toggle subsystems, and test RP overrides live in-game with zero MPQ patches (`EpicBosses.AddonSync = 1`, prefix `EBS`, zero packets sent to Playerbots):
+While `mod-epic-bosses` is **100% plug-and-play server-side** and works even if players install nothing, **installing the included `EpicBossesUI` Lua addon (`addons/EpicBossesUI/`) is strongly recommended** to control affixes, tune parameters, manage immunities, preview Atmosphere FX, and edit RP/combat encounters live in-game with zero MPQ patches (`EpicBosses.AddonSync = 1`, prefix `EBS`, zero packets sent to Playerbots):
 
-- **5-Tab Control Panel (`/eboss` or `/epicbosses`):**
-  - **Affixes:** View active zone/instance affixes and rotation source, click any of the **8 affix buttons** to toggle them live (with hover tooltips showing live numeric formulas), `Reroll`, `Set None`, `Reset Rot.`, and toggle engine scope (`Affixes ON/OFF`, `Rotation Mode`, `Count 1–4`, `Dungeons`, `Raids`, `Overworld`, `Announce`).
-  - **Tuning (`/eboss tuning`):** Live RAM-only numeric editors for every parameter across all 8 affixes (`Dmg%`, `Red%`, `HP%`, `Radius`, `MaxStacks`, `Heal%`, `Cap%`, `Duration`, `Interval`) with a 1-click **Restore `.conf`** button.
-  - **Systems (`/eboss systems`):** 1-click toggles for all 12 immersion/RP subsystems (`Auras`, `Sounds`, `CamShake`, `Transmog`, `Yells`, `Weather`, `Spells`, `AggroRst`, `Appearance`, `Rename`, `MobType`, `BlockAI`), all Vanilla CC immunities (`Immunities`, `Stun`, `Silence`, `HardCC`, `Move`, `Disarm`), and Vanilla/TBC Elemental Immunity stripping (`ON/OFF`, `AffectNonBosses`, custom `SchoolMask` + `Magic 126` / `All 127` presets).
-  - **Target & Live RP Editor (`/eboss target`):** Real-time creature inspector (Entry/DiffEntry, Expansion, Boss status, Type, Scale, Applied CC Immunities, Stripped Elemental Schools, Active EpicBosses Features, and live *Raging* / *Bolstering* combat buffs) paired with a live RAM RP editor to apply/clear `Aura SpellID`, `Model/eEntryID + Scale`, `Rename (Name|Title)`, `CreatureType`, and `BlockNativeAI` directly on the selected creature.
-  - **Options:** Independently toggle the Floating HUD, HUD lock, auto target inspection, creature tooltips, instance affix entry banners, combat alerts (*Raging* / *Volcanic*), sounds, Minimap button, window position reset, and `/eboss demo` preview mode.
+- **Spacious 7-Tab Control Panel (`540 × 560` — `/eboss` or `/epicbosses`, Full Readable Labels):**
+  - **Affixes:** View active zone/instance affixes and rotation source, click any of the **8 affix buttons** to toggle them live (with live formula tooltips), `Reroll Affixes`, `Disable Here`, `Reset Override`, **`Exclude Map`**, 4 **Quick Affix Presets** (`Boss Rush`, `Trash Chaos`, `Healer Test`, `All 8 Affixes`), an interactive **Random Pool / Fixed List** configurator, and full scope/rotation controls.
+  - **Tuning (`/eboss tuning`):** Alternating shaded full-name numeric editors for all 20 parameters across all 8 affixes + **Restore `.conf`**.
+  - **Systems (`/eboss systems`):** Clean 3×4 grid with hover tooltips for all 12 immersion/RP subsystems (`Cosmetic Auras`, `Aggro Sounds`, `Camera Shake`, `Phase Transmog`, `Aggro Yells`, `Boss Weather`, `Custom Spells`, `Threat Resets`, `Appearance Swap`, `Creature Rename`, `Creature Type`, `Block Native AI`) + Master Module controls.
+  - **Immunities (`/eboss immunities`):** Dedicated tab for all Vanilla Boss CC toggles, **interactive 7-school clickable buttons** (`Physical`, `Holy`, `Fire`, `Nature`, `Frost`, `Shadow`, `Arcane`) + presets for both **Vanilla** and **TBC Elemental Strip**, and per-target live overrides (`Force Boss`, `Exclude CC`, `Exclude Elem`).
+  - **Target RP (`/eboss target`):** Real-time creature inspector paired with a complete live RAM editor: `Aura Spell ID` + 7 quick Aura pills, `Model / eID + Scale + Weapon Mode`, **Custom Weapons (`Main-Hand / Off-Hand / Ranged` ItemIDs)**, `Name | Title`, `Creature Type`, `Weather`, `Camera Shake`, `Aggro Sound (Play & Set)`, `Phase Transmog`, `Aggro Yell`, **Custom Combat Spells**, and **Threat Resets**.
+  - **FX Studio (`/eboss fx`):** Complete **Smooth Weather & Dual-Layer Camera Shake** tuning panel (server `Fade In/Out`, `Steps`, `Intensity %`, `Radius`, `Server Strength %`, `Duration`, `Pulses`, `All Bosses Auto-Shake`, `On Aggro / Phase / Boss Death` triggers, client strength `%`) with 1-click **`Test Shake`**, **`Test Weather Cycle`**, and **`Clear Sky`**.
+  - **Options (`/eboss options`):** Independently toggle the Floating HUD, HUD lock, auto target inspection, creature tooltips, instance affix entry banners, combat alerts (*Raging* / *Volcanic*), sounds, client Camera Shake, Minimap button, window position reset, and `/eboss demo` preview mode.
 - **Movable Floating Affix & Boss HUD (`/eboss hud`) & Draggable Minimap Button:** Live compact overlay displaying active zone affixes, live **Necrotic** stack & countdown readout, target combat state, and quick `Panel` / `Reroll` / `No Affix` buttons, plus a draggable Minimap dragon icon (default `165°` so it sits cleanly alongside `GlobalScalingUI` and `GlobalScalingLootUI`).
 - **Instance Entry Banners, Combat Alerts, Creature Tooltips & Blizzard `Interface → AddOns` Panel:** Displays an affix banner upon entering Dungeons/Raids, pops combat toasts on *Raging* / *Volcanic* procs, adds `[EB]` lines to creature tooltips, and integrates natively under **Interface → AddOns → Epic Bosses**.
 
@@ -246,17 +250,26 @@ While `mod-epic-bosses` is **100% plug-and-play server-side** and works even if 
 | `.epicbosses affix list` | Player | Lists all 8 available affixes and displays the active affixes for your current map/instance. |
 | `.epicbosses sync [target]` | Player | Called automatically by `EpicBossesUI` to subscribe to live `CHAT_MSG_ADDON` (`EBS`) updates (add `target` to inspect only the selected creature). |
 | `.epicbosses toggle` | Administrator | Toggles the entire `mod-epic-bosses` module ON or OFF live in RAM. |
-| `.epicbosses set <key> [value]` | Administrator | Live RAM-only tuning of all 51 configuration keys (subsystems, immunities, elemental masks, affix toggles, rotation, and all 8 affix numeric values). Run `.epicbosses set` with no arguments to print every valid key. |
+| `.epicbosses set <key> [value]` | Administrator | Live RAM-only tuning of all 64+ configuration keys (subsystems, Smooth Weather, Dual-Layer Camera Shake, `testshake`, `testweather`, immunities, elemental masks, affix toggles, `affixpool`, `affixfixed`, `affixexcludemap`, rotation, and all 20 affix numeric values). Run `.epicbosses set` with no arguments to print every valid key. |
 | `.epicbosses affix set <list\|none\|all>` | Administrator | Overrides active affixes in the current instance/zone (e.g., `.epicbosses affix set tyrannical,raging,volcanic` or `none`). |
 | `.epicbosses affix toggle <affix>` | Administrator | Toggles a single affix ON or OFF live in the current instance/zone (or in `FixedList` if affixes are inactive here). |
 | `.epicbosses affix reroll [count]` | Administrator | Randomly rerolls `count` (1–4) affixes from the configured pool for the current instance/zone. |
 | `.epicbosses affix clear` | Administrator | Clears any custom/rolled override for the current instance/zone so it falls back to the active rotation mode. |
 | `.epicbosses target aura <SpellID\|0>` | Administrator | Applies or clears a live RAM cosmetic aura on the selected creature's Entry ID. |
-| `.epicbosses target appearance <Model\|eID\|0\|clear> [scale]` | Administrator | Applies or clears a live RAM appearance/scale override on the selected creature's Entry ID. |
+| `.epicbosses target appearance <Model\|eID\|0\|clear> [scale] [wepMode]` | Administrator | Applies or clears a live RAM appearance/scale/weapon-mode override on the selected creature's Entry ID. |
+| `.epicbosses target weapons <MH> [OH] [Ranged]` | Administrator | Equips custom ItemIDs (`WeaponMode = 3`) on the selected creature's Entry ID (`0 0 0` restores native weapons). |
 | `.epicbosses target rename <Name[\|Title]\|clear>` | Administrator | Renames (with optional `<Title>`) or restores the selected creature's Entry ID in RAM & client cache. |
 | `.epicbosses target type <1-13\|0>` | Administrator | Overrides (`1`–`13`) or restores (`0`) the selected creature's `CreatureTemplate::type` in RAM. |
 | `.epicbosses target blockai [on\|off]` | Administrator | Toggles `BlockNativeAI` in RAM for the selected creature's Entry ID (takes effect out of combat). |
-| `.epicbosses target clear` | Administrator | Clears all live RAM RP overrides (Aura, Appearance, Rename, Type, BlockNativeAI) on the selected creature's Entry ID. |
+| `.epicbosses target weather <type\|0> [grade]` | Administrator | Sets or clears localized smooth weather (`1=Rain, 2=Snow, 3=Sandstorm, 86=Thunders`) on the selected creature's Entry ID. |
+| `.epicbosses target shake <0-65>` | Administrator | Sets or clears Camera Shake ID on the selected creature's Entry ID (immediately previews shake). |
+| `.epicbosses target sound <SoundID\|0>` | Administrator | Sets or clears aggro Sound ID on the selected creature's Entry ID (immediately previews sound). |
+| `.epicbosses target yell <text\|clear>` | Administrator | Sets or clears aggro Yell text on the selected creature's Entry ID. |
+| `.epicbosses target transmog <hpPct> <displayId>` | Administrator | Sets or clears in-combat Phase Transmog (`0 0` to clear) on the selected creature's Entry ID. |
+| `.epicbosses target spell <SpellID\|clear> [cdMs] [hpPct] [tgt] [emote]` | Administrator | Adds a live custom combat spell or clears all custom spells on the selected creature's Entry ID. |
+| `.epicbosses target aggroreset <cdMs\|clear> [hpPct] [switch] [emote]` | Administrator | Adds a live threat reset or clears all threat resets on the selected creature's Entry ID. |
+| `.epicbosses target forceboss / excludeimm / excludeelem [on\|off]` | Administrator | Toggles `ForceBoss`, CC Immunity Exclusion, or Elemental Strip Exclusion in RAM for the selected creature's Entry ID. |
+| `.epicbosses target clear` | Administrator | Clears all live RAM RP, FX, spell, and threat-reset overrides on the selected creature's Entry ID. |
 
 ### Client Addon Commands (`/eboss` or `/epicbosses`)
 
@@ -264,8 +277,12 @@ While `mod-epic-bosses` is **100% plug-and-play server-side** and works even if 
 | :--- | :--- |
 | `/eboss` | Opens or closes the **Epic Bosses UI** control panel (also via Minimap icon or **Interface → AddOns → Epic Bosses**). |
 | `/eboss tuning` | Opens the **Tuning** tab (live numeric parameters for all 8 affixes). |
-| `/eboss systems` | Opens the **Systems** tab (all subsystems + Vanilla/TBC immunities). |
-| `/eboss target` | Inspects the selected creature and opens the **Target & RP Editor** tab. |
+| `/eboss systems` | Opens the **Systems** tab (all 12 immersion/RP subsystems). |
+| `/eboss immunities` | Opens the **Immunities** tab (Vanilla CC + interactive 7-school Vanilla/TBC Elemental Strip). |
+| `/eboss target` | Inspects the selected creature and opens the **Target RP & Combat Editor** tab. |
+| `/eboss fx` | Opens the **FX Studio** tab (Smooth Weather & Dual-Layer Camera Shake). |
+| `/eboss testshake [pct]` | Triggers an immediate Dual-Layer Camera Shake test. |
+| `/eboss testweather [1\|2\|3\|86\|0]` | Smoothly fades in Rain (`1`), Snow (`2`), Sandstorm (`3`), Thunders (`86`), or fades out to clear sky (`0`). |
 | `/eboss hud` | Toggles the movable **Floating Affix & Boss HUD** ON or OFF. |
 | `/eboss reroll` | Shortcut for `.epicbosses affix reroll`. |
 | `/eboss sync` | Requests a fresh full sync from the server. |
@@ -291,14 +308,19 @@ EpicBosses.Enable = 1
 
 # 1. Cosmetic Auras (CreatureID SpellID)
 EpicBosses.Auras.Enable = 1
-EpicBosses.Auras = "11517 23511, 11518 16567, 11519 33902, 11520 46231"
+EpicBosses.Auras = "11517 23511, 11518 16567, 11519 22577, 11520 46231"
 
 # 2. Aggro Sounds and Roars (CreatureID SoundID)
 EpicBosses.Sounds.Enable = 1
 EpicBosses.Sounds = "11517 7136, 11518 8316, 11519 8593, 11520 8580"
 
-# 3. Camera Shakes (CreatureID ShakeType[1-65])
-EpicBosses.CameraShake.Enable = 1
+# 3. Dual-Layer Camera Shakes (CreatureID ShakeType[1-65])
+EpicBosses.CameraShake.Enable       = 1
+EpicBosses.CameraShake.IntensityPct = 100
+EpicBosses.CameraShake.DurationMs   = 1200
+EpicBosses.CameraShake.Pulses       = 2
+EpicBosses.CameraShake.Events       = 3
+EpicBosses.CameraShake.AllBosses    = 0
 EpicBosses.CameraShake = "11517 65, 11518 64, 11519 63, 11520 65"
 
 # 4. In-Combat Transmogrification / Phase Change (CreatureID HealthPct NewDisplayID)
@@ -309,8 +331,13 @@ EpicBosses.Transmog = "11517 50.0 14352, 11518 40.0 4609, 11519 30.0 18635, 1152
 EpicBosses.Yells.Enable = 1
 EpicBosses.Yells = "11517|My cave! You should not have come!, 11518|The Burning Blade will consume this world!, 11519|The poison already flows through your veins..., 11520|I smell the delicious scent of your mortal souls..."
 
-# 6. Weather Manipulation (CreatureID WeatherType[1=Rain,2=Snow,3=Sandstorm] Intensity[0.1-1.0])
-EpicBosses.Weather.Enable = 1
+# 6. Smooth Weather Manipulation (CreatureID WeatherType[1=Rain,2=Snow,3=Sandstorm,86=Thunders] Intensity[0.1-1.0])
+EpicBosses.Weather.Enable       = 1
+EpicBosses.Weather.FadeInSec    = 6
+EpicBosses.Weather.FadeOutSec   = 8
+EpicBosses.Weather.Steps        = 5
+EpicBosses.Weather.IntensityPct = 100
+EpicBosses.Weather.Radius       = 120
 EpicBosses.Weather = "11517 3 1.0, 11518 1 1.0, 11519 1 0.5, 11520 2 1.0"
 
 # 7. Custom Boss Spells & Animations (CreatureID SpellID IntervalMs HealthPct TargetType EmoteID Triggered)
@@ -435,10 +462,10 @@ To edit persistent defaults or revert all RAM-only experiments:
 2. Launch WoW, click **AddOns** on the character selection screen, and enable **Epic Bosses UI**.
 3. Log in, click the Minimap dragon button (or type `/eboss` / open **Interface → AddOns → Epic Bosses**), and verify the status reads **Synced**.
 
-### Upgrading from `v1.x` to `v2.0.0`
-- Backwards-compatible with `v1.x` configs: pull the updated `src/EpicBosses.hpp` and `src/EpicBosses.cpp` and recompile `worldserver`.
-- Copy sections `14. Companion Client Addon Sync` (`EpicBosses.AddonSync = 1`) and `15. Dungeon & Raid Affixes` (`EpicBosses.Affixes.*`) from `conf/mod_epic_bosses.conf.dist` into your active `configs/modules/mod_epic_bosses.conf` (affixes default to disabled `0` so existing servers keep identical balance until enabled).
-- Copy `addons/EpicBossesUI/` into `<WoW_3.3.5a>/Interface/AddOns/EpicBossesUI/` to enable the companion UI.
+### Upgrading to `v2.1.0`
+- Pull **both** `src/EpicBosses.hpp` and `src/EpicBosses.cpp`, rebuild the **`modules`** target in Visual Studio (`RelWithDebInfo`), then build **`worldserver`**.
+- Merge the new `EpicBosses.Weather.*` (`FadeInSec`, `FadeOutSec`, `Steps`, `IntensityPct`, `Radius`) and `EpicBosses.CameraShake.*` (`IntensityPct`, `DurationMs`, `Pulses`, `Events`, `AllBosses`) keys from `conf/mod_epic_bosses.conf.dist` into your active `configs/modules/mod_epic_bosses.conf`.
+- Update `addons/EpicBossesUI/` in `<WoW_3.3.5a>/Interface/AddOns/EpicBossesUI/` and `/reload` to unlock the 7-tab `EpicBossesUI` v2.1.0 (dedicated `Immunities` & `FX Studio` tabs, Rotation Pool editor, and full Target RP/FX/Spells/Weapons controls).
 
 ---
 
